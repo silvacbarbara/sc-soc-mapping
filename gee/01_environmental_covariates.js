@@ -1,899 +1,387 @@
 /**
  * @name
- *   SOIL ORGANIC CARBON PREDICTION
- *   UNIVERSIDADE DE BRASILIA - UnB
+ *   SOIL ORGANIC CARBON PREDICTION – 01 CONTAINER (MOSAICO DE COVARIÁVEIS)
+ *   UNIVERSIDADE DE BRASÍLIA – UnB
  *
  * @author
- *   Barbara Costa da Silva
+ *   Bárbara Costa da Silva
  *
  * @description
- *   Environmental covariates for SOC stock prediction in Santa Catarina.
- *   Variables are organized according to the SCORPAN framework.
+ *   Covariáveis ambientais contínuas para a predição do estoque de COS (0–30 cm) em Santa Catarina,
+ *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
+ *   Grade: MERIT DEM (3", ~90 m). Recorte: retângulo envolvente do estado.
+ *   Camadas de 30 m (Landsat, SoilGrids gap-fill, MapBiomas Solo) são agregadas à grade do MERIT
+ *   pela média dos pixels de 30 m contidos em cada célula, e não por vizinho mais próximo.
  *
- *   Changes from V023 are documented in docs/01_environmental_covariates_changelog.md.
+ *   SAÍDAS
+ *     predictions/container_estatico_v024 ......... covariáveis estáticas (uma imagem)
+ *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação por ano de coleta
+ *   Treinamento (script 02): estático + imagem do ano de coleta de cada amostra.
+ *   Mapa: estático + imagem de MAP_YEAR.
  *
  * @version V024
+ *
+ * BANDAS, GRUPO E JUSTIFICATIVA (usar no notebook B)
+ *   Solo (s) ........... bdod, cec, cfvo, phh2o, clay_fraction, sand_fraction, silt_fraction,
+ *                        stoniness_50, stoniness_90, wcsat
+ *                        -> propriedades da matriz do solo; SEM covariáveis derivadas de COS.
+ *   Clima (c) .......... tmean, temp_range, precipitation, precip_seasonality (WorldClim V1, 1 km)
+ *                        -> controle regional de entrada e decomposição; contraparte do relevo regional.
+ *   Organismos (o) ..... ndvi, evi, ndmi, gcvi, gli, nbr, brightness, cosri  [COLEÇÃO DINÂMICA:
+ *                        uma imagem por ano de coleta, Landsat ano ± 1, TM/ETM+ harmonizado ao OLI]
+ *                        -> cobertura vegetal próxima ao período de amostragem.
+ *   Material de origem (p) iron_oxide, ferrous_iron, clay_minerals, bare_obs_count
+ *                        (Landsat 8/9, 2013–2024, só observações de solo exposto)
+ *                        -> proxies espectrais da mineralogia; tratados como estáticos.
+ *   Relevo local ....... slope, aspect_sin, aspect_cos, eastness, northness, convergence,
+ *                        roughness, vrm, tpi, pcurv, tcurv                    (janela 3 x 3)
+ *   Relevo vertente .... curv_long, curv_cross, curv_min, curv_max (15 x 15), cti, spi,
+ *                        midSlope, valleydepth, hand, tpi_1000m, sd_1000m
+ *   Relevo regional .... elevation, dev_magnitude, dev_scale, rough_magnitude, rough_scale,
+ *                        tpi_5000m, sd_5000m, tpi_15000m, sd_15000m, log_drainage_area
+ *   Posição (n) ........ OGC_0, OGC_30, OGC_60, OGC_90, OGC_120, OGC_150
+ *   Contexto ........... lf_comp, ubr_cod  (NÃO são preditoras: usadas na validação por unidade
+ *                        de relevo e na análise dos resíduos)
+ *   Controle ........... n_obs_landsat (dinâmica), bare_obs_count (NÃO são preditoras)
  */
 
 // ============================================================================
-// 01. CONFIGURATION
+// 01. CONFIGURAÇÃO
 // ============================================================================
 
 var version = '024';
-var curvature = '15x15';
 
-var startDate = '2020-07-01';
-var endDate = '2025-08-01';
+// Anos de coleta das amostras (histograma do asset c04_2026_11_29_soildata_soc_modeling em SC).
+// O bloco 01b confere se todos os anos do asset estão nesta lista.
+var SAMPLE_YEARS = [1985, 1986, 1987, 1988, 1995, 1997, 1999, 2004, 2005, 2006, 2008, 2016, 2023];
+var WINDOW = 1;               // composição Landsat em ano ± WINDOW
+var MAP_YEAR = 2016;          // ano da cobertura vegetal usado no mapa final (declarar no texto)
+var EXPORT_STATIC = true;     // mosaico estático (uma tarefa)
+var EXPORT_DYNAMIC = true;    // índices de vegetação por ano (uma tarefa por ano)
+var MINERAL_START = 2013;     // índices minerais: Landsat 8/9 (estáticos)
+var MINERAL_END = 2024;
+var MIN_BARE_OBS = 3;         // mínimo de observações de solo exposto por pixel
 
-var climateStartYear = 1991;
-var climateEndYear = 2020;
+var SAMPLES_ASSET = 'projects/mapbiomas-brazil/assets/SOIL/POINTS/collection4/carbon/c04_2026_11_29_soildata_soc_modeling';
+var F_YEAR = 'year';
 
-// Output grid: SIRGAS 2000 / UTM zone 22S, 30 m.
-var exportCrs = 'EPSG:31982';
-var exportScale = 30;
+var basePath = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/';
+var polygon = ee.FeatureCollection(basePath + 'IBGE-2024-santa-catarina').geometry();
+var region = polygon.bounds(1);   // retângulo envolvente: sem recorte pela linha de costa
 
-// NDVI threshold used to screen relatively bare-soil Landsat observations.
-var bareSoilNdviThreshold = 0.35;
+var CURV_ASSET = basePath + 'Brasil_Cur_15x15_SC';
+// As formas de terreno usam as curvaturas mínima e máxima (informado: b3 = mínima, b4 = máxima).
+var CURV_BANDS = ['b1', 'b2', 'b3', 'b4'];
+var CURV_NAMES = ['curv_long', 'curv_cross', 'curv_min', 'curv_max'];
+var CURV_SCALE = 100000;
 
-// Products that are themselves SOC predictions or are defined from SOC
-// (SoilGrids SOC, HiHydroSoil ORMC, FAO Black Soil). Including them as
-// predictors makes the model partly circular and masks soil-relief
-// relationships in variable-importance analyses. Set to true only for
-// a comparison run.
-var includeSocDerivedProducts = false;
+var TERRAIN_MS_ASSET = basePath + 'terreno_multiescala_v1';
+var LANDFORM_ASSET = basePath + 'SC_LandForms';
+var UBR_ASSET = 'projects/mapbiomas-brazil/assets/ANCILLARY/EMBRAPA/UBR_un-basica-relevo-brasil';
 
-var polygon = ee.FeatureCollection(
-  'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/IBGE-2024-santa-catarina'
-).geometry();
+// Grade de saída: a do MERIT DEM (3" = 1/1200°, origem em -180, 90).
+var MERIT_CRS = 'EPSG:4326';
+var MERIT_TRANSFORM = [1 / 1200, 0, -180, 0, -1 / 1200, 90];
 
-var exportRegion = polygon.bounds(1);
+// Projeção dos compostos Landsat (medianas não têm projeção própria): UTM 22 (WRS-2 usa
+// zona norte também no hemisfério sul), 30 m. Necessária para a agregação por média.
+var LANDSAT_PROJ = ee.Projection('EPSG:32622').atScale(30);
 
-Map.addLayer(polygon, {}, 'Santa Catarina', false);
+Map.centerObject(polygon, 7);
 
-// Covariates coarser than the 30 m output grid are resampled bilinearly
-// (continuous variables only) to avoid blocky artefacts at 30 m.
-function bilinear(image) {
-  return image.resample('bilinear');
+var dem = ee.Image('MERIT/DEM/v1_0_3').select('dem').rename('elevation');
+
+// Agrega uma imagem de 30 m à grade do MERIT pela média dos pixels de 30 m de cada célula
+// (~9 pixels). Sem isto, a exportação na grade de 90 m tomaria um único pixel de 30 m
+// (vizinho mais próximo), o que descarta ~8/9 da informação e adiciona ruído.
+function toMeritGrid(image) {
+  return image
+    .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 64})
+    .reproject({crs: MERIT_CRS, crsTransform: MERIT_TRANSFORM});
 }
 
 // ============================================================================
-// 02. LANDSAT 8 COLLECTION 2 - LEVEL 2
+// 01b. CONFERÊNCIA DOS ANOS DE COLETA
 // ============================================================================
 
-// Landsat 8 spectral bands.
-var landsatBands = [
-  'SR_B2', // Blue
-  'SR_B3', // Green
-  'SR_B4', // Red
-  'SR_B5', // NIR
-  'SR_B6', // SWIR1
-  'SR_B7'  // SWIR2
-];
+var assetYears = ee.FeatureCollection(SAMPLES_ASSET).filterBounds(polygon)
+  .aggregate_array(F_YEAR).map(function (y) { return ee.Number(y).round(); }).distinct().sort();
+print('Anos de coleta no asset (SC)', assetYears);
+// Deve ser vazia: anos sem imagem dinâmica deixam as amostras sem índices de vegetação.
+print('Anos do asset ausentes em SAMPLE_YEARS', assetYears.removeAll(SAMPLE_YEARS));
 
-// Mask fill, dilated cloud, cirrus, cloud, cloud shadow and snow
-// (QA_PIXEL bits 0-5), plus radiometrically saturated pixels.
-function maskLandsat(image) {
+// ============================================================================
+// 02. SOLO – SOILGRIDS, MAPBIOMAS SOLO C4, HIHYDROSOIL (sem derivadas de COS)
+// ============================================================================
 
-  var qa = image.select('QA_PIXEL');
-
-  var mask = qa.bitwiseAnd(parseInt('111111', 2)).eq(0)
-    .and(image.select('QA_RADSAT').eq(0));
-
-  return image.updateMask(mask);
+// Média ponderada pela espessura para 0–30 cm: 0–5 (1/6), 5–15 (2/6), 15–30 cm (3/6).
+// CONFERIR: bandas 0, 1 e 2 correspondem a 0–5, 5–15 e 15–30 cm.
+var soilGridPath = 'projects/mapbiomas-workspace/SOLOS/COVARIAVEIS/ISRIC_SOILGRIDS_30M_GAPFILL/';
+function sg030(name) {
+  var im = ee.Image(soilGridPath + name + '_30m');
+  return im.select(0).multiply(1 / 6).add(im.select(1).multiply(2 / 6)).add(im.select(2).multiply(3 / 6))
+    .rename(name);
 }
 
-// Apply Landsat Collection 2 scale factors and mask physically invalid
-// reflectance values (outside 0-1).
-function applyScaleFactors(image) {
-
-  var optical = image.select('SR_B.*')
-    .multiply(0.0000275)
-    .add(-0.2);
-
-  var validReflectance = optical.select(landsatBands)
-    .reduce(ee.Reducer.min()).gt(0)
-    .and(optical.select(landsatBands).reduce(ee.Reducer.max()).lte(1));
-
-  return image.addBands(optical, null, true)
-    .updateMask(validReflectance);
+var soilPath = 'projects/mapbiomas-public/assets/brazil/soil/collection4/';
+function gran(name) {   // camadas 0–10, 10–20, 20–30 cm: mesma espessura, média simples
+  var folder = soilPath + 'mapbiomas_brazil_collection4_soil_psd_' + name + '_v1/' + name;
+  return ee.Image(folder + '_000_010_v1').select(0)
+    .add(ee.Image(folder + '_010_020_v1').select(0))
+    .add(ee.Image(folder + '_020_030_v1').select(0))
+    .divide(3).rename(name);
 }
+var stonPath = soilPath + 'mapbiomas_brazil_collection4_soil_psd_stoniness_v1/';
 
-var landsatCollection = ee.ImageCollection(
-  'LANDSAT/LC08/C02/T1_L2'
-)
-  .filterDate(startDate, endDate)
-  .filterBounds(polygon)
-  .filter(ee.Filter.lt('CLOUD_COVER', 80))
-  .map(maskLandsat)
-  .map(applyScaleFactors)
-  .select(landsatBands);
+// Camadas de 30 m: agregadas à grade do MERIT pela média (uma a uma, pois cada fonte
+// tem a sua projeção).
+var soil30 = ee.Image.cat([
+  sg030('bdod'), sg030('cec'), sg030('cfvo'), sg030('phh2o'),
+  gran('clay_fraction'), gran('sand_fraction'), gran('silt_fraction'),
+  ee.Image(stonPath + 'soil_depth_stoniness_50_v1').select(0).rename('stoniness_50'),
+  ee.Image(stonPath + 'soil_depth_stoniness_90_v1').select(0).rename('stoniness_90')
+].map(toMeritGrid));
 
-// General spectral composite.
-var landsat = landsatCollection.median();
+// HiHydroSoil v2 (250 m) é armazenado como inteiro × 10000: fator 0,0001 -> m³/m³.
+// CONFERIR no catálogo awesome-gee-community-catalog. Não muda o ajuste de modelos de
+// árvore (transformação linear), mas muda as unidades em gráficos e tabelas.
+var hhs = 'projects/sat-io/open-datasets/HiHydroSoilv2_0/wcsat/WCsat_';
+var wcsat = ee.Image(hhs + '0-5cm_M_250m').multiply(1 / 6)
+  .add(ee.Image(hhs + '5-15cm_M_250m').multiply(2 / 6))
+  .add(ee.Image(hhs + '15-30cm_M_250m').multiply(3 / 6))
+  .multiply(0.0001)
+  .rename('wcsat');
+
+var soil = soil30.addBands(wcsat);
 
 // ============================================================================
-// 03. SPECTRAL INDICES
+// 03. CLIMA – WORLDCLIM V1 (1960–1990, 30")
 // ============================================================================
 
-var blue = landsat.select('SR_B2');
-var green = landsat.select('SR_B3');
-var red = landsat.select('SR_B4');
-var nir = landsat.select('SR_B5');
-var swir1 = landsat.select('SR_B6');
-var swir2 = landsat.select('SR_B7');
-
-// Normalized Difference Vegetation Index.
-var ndvi = nir.subtract(red)
-  .divide(nir.add(red))
-  .rename('ndvi');
-
-// Enhanced Vegetation Index.
-var evi = landsat.expression(
-  '2.5 * ((nir - red) / (nir + 6 * red - 7.5 * blue + 1))',
-  {
-    nir: nir,
-    red: red,
-    blue: blue
-  }
-).rename('evi');
-
-// Normalized Difference Water Index (Green-NIR, McFeeters).
-var ndwi = green.subtract(nir)
-  .divide(green.add(nir))
-  .rename('ndwi');
-
-// Normalized Difference Moisture Index.
-var ndmi = nir.subtract(swir1)
-  .divide(nir.add(swir1))
-  .rename('ndmi');
-
-// Green Chlorophyll Vegetation Index.
-var gcvi = nir.divide(green.max(0.001))
-  .subtract(1)
-  .rename('gcvi');
-
-// Brightness Index (Red-NIR).
-var brightness = red.pow(2)
-  .add(nir.pow(2))
-  .sqrt()
-  .rename('brightness');
-
-// Green Leaf Index.
-var gli = green.multiply(2)
-  .subtract(red)
-  .subtract(blue)
-  .divide(
-    green.multiply(2).add(red).add(blue)
-  )
-  .rename('gli');
-
-// Normalized Burn Ratio.
-var nbr = nir.subtract(swir2)
-  .divide(nir.add(swir2))
-  .rename('nbr');
-
-// Combined Spectral Response Index.
-var cosri = landsat.expression(
-  '((blue + green) / (red + nir)) * ((nir - red) / (nir + red))',
-  {
-    blue: blue,
-    green: green,
-    red: red,
-    nir: nir
-  }
-).rename('cosri');
-
-var spectralMosaic = ee.Image.cat([
-  ndvi,
-  evi,
-  ndwi,
-  ndmi,
-  gcvi,
-  brightness,
-  gli,
-  nbr,
-  cosri
+var wc = ee.Image('WORLDCLIM/V1/BIO');
+var climate = ee.Image.cat([
+  wc.select('bio01').multiply(0.1).rename('tmean'),        // °C
+  wc.select('bio07').multiply(0.1).rename('temp_range'),   // °C
+  wc.select('bio12').rename('precipitation'),               // mm/ano
+  wc.select('bio15').rename('precip_seasonality')           // CV, %
 ]);
 
-print('Vegetation spectral indices', spectralMosaic);
-
 // ============================================================================
-// 04. SPECTRAL MINERALOGICAL PROXIES
+// 04. LANDSAT C2 L2 HARMONIZADO (Landsat 5, 7, 8 e 9)
 // ============================================================================
 
-// Identify relatively bare-soil observations.
-// This is a spectral screening procedure, not a direct mineralogical map.
+var COMMON = ['blue', 'green', 'red', 'nir', 'swir1', 'swir2'];
+var TM_BANDS = ['SR_B1', 'SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B7'];
+var OLI_BANDS = ['SR_B2', 'SR_B3', 'SR_B4', 'SR_B5', 'SR_B6', 'SR_B7'];
 
-var bareSoilCollection = landsatCollection.map(function(image) {
+// Harmonização ETM+ -> OLI (Roy et al., 2016, regressão OLS), aplicada também ao TM (aproximação
+// usual: os coeficientes foram ajustados para o ETM+). As amostras vão de 1985 a 2023, então os
+// índices de anos diferentes precisam estar na mesma escala radiométrica.
+var ROY_SLOPE = ee.Image.constant([0.8474, 0.8483, 0.9047, 0.8462, 0.8937, 0.9071]).rename(COMMON);
+var ROY_ITCP = ee.Image.constant([0.0003, 0.0088, 0.0061, 0.0412, 0.0254, 0.0172]).rename(COMMON);
 
-  var imageNdvi = image.normalizedDifference([
-    'SR_B5',
-    'SR_B4'
-  ]);
-
-  return image.updateMask(imageNdvi.lt(bareSoilNdviThreshold));
-
-});
-
-// Median composite of relatively bare-soil observations.
-var bareSoilMedian = bareSoilCollection.median();
-
-// Fill pixels without bare-soil observations with the general composite.
-// In those pixels the ratios describe the vegetated surface, not the soil:
-// bare_obs_count (0 = filled pixel) must be used to qualify the proxies.
-var mineralComposite = bareSoilMedian.unmask(landsat);
-
-var bareObservationCount = bareSoilCollection
-  .select('SR_B4')
-  .count()
-  .unmask(0)
-  .rename('bare_obs_count');
-
-var mineralBlue = mineralComposite.select('SR_B2');
-var mineralRed = mineralComposite.select('SR_B4');
-var mineralNir = mineralComposite.select('SR_B5');
-var mineralSwir1 = mineralComposite.select('SR_B6');
-var mineralSwir2 = mineralComposite.select('SR_B7');
-
-// Ferric iron oxide spectral ratio (Red / Blue).
-var ironOxide = mineralRed
-  .divide(mineralBlue.max(0.001))
-  .rename('iron_oxide');
-
-// Ferrous iron spectral ratio (SWIR1 / NIR).
-var ferrousIron = mineralSwir1
-  .divide(mineralNir.max(0.001))
-  .rename('ferrous_iron');
-
-// Clay / hydroxyl-bearing mineral spectral ratio (SWIR1 / SWIR2).
-// V023 also exported 'carbonate_proxy' (identical SWIR1 / SWIR2 ratio) and
-// 'hydroxyl_index' (normalized difference of the same two bands, a
-// monotonic transform of this ratio). Both were removed as redundant;
-// Landsat OLI has no band able to separate carbonate absorption features.
-var clayMinerals = mineralSwir1
-  .divide(mineralSwir2.max(0.001))
-  .rename('clay_minerals');
-
-var mineralIndices = ee.Image.cat([
-  ironOxide,
-  ferrousIron,
-  clayMinerals,
-  bareObservationCount
-]);
-
-print('Mineralogical spectral proxies', mineralIndices);
-
-Map.addLayer(
-  ironOxide.clip(polygon),
-  {min: 0.5, max: 2.5, palette: ['blue', 'white', 'red']},
-  'Iron oxide proxy',
-  false
-);
-
-// ============================================================================
-// 05. SOIL PROPERTIES - SOILGRIDS
-// ============================================================================
-
-// SoilGrids depth-weighted aggregation for 0-30 cm.
-// Bands 0, 1 and 2 are assumed to be the 0-5, 5-15 and 15-30 cm intervals.
-// Weights are the interval thickness divided by 30 cm (5/30, 10/30, 15/30).
-
-var soilGridPath =
-  'projects/mapbiomas-workspace/SOLOS/COVARIAVEIS/ISRIC_SOILGRIDS_30M_GAPFILL/';
-
-var soilProperties = [
-  'bdod',
-  'cec',
-  'cfvo',
-  'phh2o'
-];
-
-if (includeSocDerivedProducts) {
-  soilProperties.push('soc');
+function prep(bands, toOli) {
+  return function (image) {
+    var qa = image.select('QA_PIXEL');
+    var clear = qa.bitwiseAnd(1 << 0).eq(0)                                        // fill
+      .and(qa.bitwiseAnd(1 << 1).eq(0)).and(qa.bitwiseAnd(1 << 2).eq(0))         // nuvem dilatada, cirrus
+      .and(qa.bitwiseAnd(1 << 3).eq(0)).and(qa.bitwiseAnd(1 << 4).eq(0))         // nuvem, sombra
+      .and(qa.bitwiseAnd(1 << 5).eq(0))                                          // neve
+      .and(image.select('QA_RADSAT').eq(0));                                     // saturação
+    var sr = image.select(bands).multiply(0.0000275).add(-0.2).rename(COMMON);
+    if (toOli) sr = sr.multiply(ROY_SLOPE).add(ROY_ITCP);
+    // Reflectância fisicamente inválida (< 0 ou > 1) em qualquer banda.
+    var valid = sr.reduce(ee.Reducer.min()).gt(0).and(sr.reduce(ee.Reducer.max()).lte(1));
+    // A álgebra de imagens descarta as propriedades: sem copyProperties, filterDate
+    // posterior (ex.: janela do ETM+) eliminaria todas as imagens.
+    return ee.Image(sr.updateMask(clear.and(valid))
+      .copyProperties(image, ['system:time_start', 'SPACECRAFT_ID']));
+  };
 }
 
-var soilGridImages = soilProperties.map(function(name) {
+function landsat(id, bands, toOli, start, end) {
+  return ee.ImageCollection(id).filterBounds(region).filterDate(start, end)
+    .filter(ee.Filter.lt('CLOUD_COVER', 80)).map(prep(bands, toOli));
+}
 
-  var image = ee.Image(soilGridPath + name + '_30m');
-
-  return image.select(0).multiply(1 / 6)
-    .add(image.select(1).multiply(2 / 6))
-    .add(image.select(2).multiply(3 / 6))
-    .rename(name)
-    .toFloat();
-
-});
-
-var soilGrid = ee.Image.cat(soilGridImages);
+// Todas as imagens de um intervalo de anos (o sensor é escolhido pela data de cada coleção).
+function landsatYears(y0, y1) {
+  var start = y0 + '-01-01', end = (y1 + 1) + '-01-01';
+  return landsat('LANDSAT/LT05/C02/T1_L2', TM_BANDS, true, start, end)
+    .merge(landsat('LANDSAT/LE07/C02/T1_L2', TM_BANDS, true, start, end)
+      .filterDate('1999-01-01', '2003-05-31'))                       // ETM+ antes da falha do SLC
+    .merge(landsat('LANDSAT/LC08/C02/T1_L2', OLI_BANDS, false, start, end))
+    .merge(landsat('LANDSAT/LC09/C02/T1_L2', OLI_BANDS, false, start, end));
+}
 
 // ============================================================================
-// 06. MAPBIOMAS SOIL COLLECTION 4 - GRANULOMETRY
+// 05. ORGANISMOS – ÍNDICES DE VEGETAÇÃO POR ANO DE COLETA (COLEÇÃO DINÂMICA)
 // ============================================================================
 
-var soilPath =
-  'projects/mapbiomas-public/assets/brazil/soil/collection4/';
-
-// Three intervals of equal thickness (10 cm): the arithmetic mean is
-// the thickness-weighted mean for 0-30 cm.
-var depths = [
-  '000_010',
-  '010_020',
-  '020_030'
-];
-
-function loadGranulometry(folder, prefix, outputName) {
-
-  var images = depths.map(function(depth) {
-
-    return ee.Image(
-      soilPath + folder + '/' +
-      prefix + '_' + depth + '_v1'
-    ).select(0);
-
+// Uma imagem por ano de coleta, composta pela mediana de YEAR ± WINDOW. O script 02 extrai, em cada
+// amostra, os índices do seu ano; o mapa usa a imagem de MAP_YEAR. Os índices são calculados a
+// 30 m e depois agregados à grade do MERIT.
+function vegetationYear(year) {
+  var col = landsatYears(year - WINDOW, year + WINDOW);
+  var s = col.median();
+  var b = s.select('blue'), g = s.select('green'), r = s.select('red');
+  var n = s.select('nir'), s1 = s.select('swir1'), s2 = s.select('swir2');
+  var indices30 = ee.Image.cat([
+    n.subtract(r).divide(n.add(r)).rename('ndvi'),
+    s.expression('2.5 * ((n - r) / (n + 6 * r - 7.5 * b + 1))', {n: n, r: r, b: b}).rename('evi'),
+    n.subtract(s1).divide(n.add(s1)).rename('ndmi'),
+    n.divide(g.max(0.001)).subtract(1).rename('gcvi'),
+    g.multiply(2).subtract(r).subtract(b).divide(g.multiply(2).add(r).add(b)).rename('gli'),
+    n.subtract(s2).divide(n.add(s2)).rename('nbr'),
+    r.pow(2).add(n.pow(2)).sqrt().rename('brightness'),
+    s.expression('((b + g) / (r + n)) * ((n - r) / (n + r))', {b: b, g: g, r: r, n: n}).rename('cosri'),
+    col.select('red').count().rename('n_obs_landsat')       // controle de qualidade (não é preditora)
+  ]).setDefaultProjection(LANDSAT_PROJ);
+  return toMeritGrid(indices30).toFloat().set({
+    year: year,
+    'system:time_start': ee.Date.fromYMD(year, 7, 1).millis()
   });
-
-  return ee.ImageCollection.fromImages(images)
-    .mean()
-    .setDefaultProjection(images[0].projection())
-    .rename(outputName)
-    .toFloat();
-
 }
 
-var clay = loadGranulometry(
-  'mapbiomas_brazil_collection4_soil_psd_clay_fraction_v1',
-  'clay_fraction',
-  'clay_fraction'
-);
-
-var sand = loadGranulometry(
-  'mapbiomas_brazil_collection4_soil_psd_sand_fraction_v1',
-  'sand_fraction',
-  'sand_fraction'
-);
-
-var silt = loadGranulometry(
-  'mapbiomas_brazil_collection4_soil_psd_silt_fraction_v1',
-  'silt_fraction',
-  'silt_fraction'
-);
-
 // ============================================================================
-// 07. MAPBIOMAS SOIL COLLECTION 4 - STONINESS
+// 06. MATERIAL DE ORIGEM – ÍNDICES MINERAIS DE SOLO EXPOSTO (Landsat 8/9)
 // ============================================================================
 
-// Depth to dominant stoniness (50% coarse fragments by volume).
-var stoniness50 = ee.Image(
-  soilPath +
-  'mapbiomas_brazil_collection4_soil_psd_stoniness_v1/soil_depth_stoniness_50_v1'
-).select(0).rename('stoniness_50');
+// A mineralogia é estável no tempo: usa-se o período OLI (2013–2024) para acumular observações
+// de solo exposto. Critério restritivo (NDVI < 0,25 e NBR2 < 0,075); pixels com menos de
+// MIN_BARE_OBS observações ficam sem valor (não são preenchidos com vegetação).
+// Em áreas de floresta permanente estas bandas ficarão sem valor: conferir no script 02 a
+// fração de amostras cobertas antes de usá-las como preditoras.
+var mStart = MINERAL_START + '-01-01';
+var mEnd = (MINERAL_END + 1) + '-01-01';
+var bare = landsat('LANDSAT/LC08/C02/T1_L2', OLI_BANDS, false, mStart, mEnd)
+  .merge(landsat('LANDSAT/LC09/C02/T1_L2', OLI_BANDS, false, mStart, mEnd))
+  .map(function (im) {
+    var ndvi = im.normalizedDifference(['nir', 'red']);
+    var nbr2 = im.normalizedDifference(['swir1', 'swir2']);
+    return im.updateMask(ndvi.lt(0.25).and(nbr2.lt(0.075)));
+  });
+var bareCount = bare.select('red').count().unmask(0).rename('bare_obs_count');
+var bm = bare.median().updateMask(bareCount.gte(MIN_BARE_OBS));
 
-// Depth to extreme stoniness (90% coarse fragments by volume).
-var stoniness90 = ee.Image(
-  soilPath +
-  'mapbiomas_brazil_collection4_soil_psd_stoniness_v1/soil_depth_stoniness_90_v1'
-).select(0).rename('stoniness_90');
+var minerals = toMeritGrid(ee.Image.cat([
+  bm.select('red').divide(bm.select('blue').max(0.001)).rename('iron_oxide'),       // óxidos de Fe3+
+  bm.select('swir1').divide(bm.select('nir').max(0.001)).rename('ferrous_iron'),    // Fe2+
+  bm.select('swir1').divide(bm.select('swir2').max(0.001)).rename('clay_minerals'), // argilominerais (OH)
+  bareCount
+]).setDefaultProjection(LANDSAT_PROJ));
 
-var stoniness = ee.Image.cat([
-  stoniness50,
-  stoniness90
+// ============================================================================
+// 07. RELEVO – LOCAL (3 x 3), VERTENTE E REGIONAL
+// ============================================================================
+
+function geomorpho(name, outputName) {
+  return ee.ImageCollection('projects/sat-io/open-datasets/Geomorpho90m/' + name)
+    .filterBounds(region).mosaic().select('b1').rename(outputName);
+}
+
+var meritHydro = ee.Image('MERIT/Hydro/v1_0_1');
+var terrainMS = ee.Image(TERRAIN_MS_ASSET);
+
+var reliefLocal = ee.Image.cat([
+  ee.Terrain.slope(dem).multiply(Math.PI / 180).tan().multiply(100).rename('slope'),   // %
+  geomorpho('aspect-sine', 'aspect_sin'), geomorpho('aspect-cosine', 'aspect_cos'),
+  geomorpho('eastness', 'eastness'), geomorpho('northness', 'northness'),
+  geomorpho('convergence', 'convergence'), geomorpho('roughness', 'roughness'),
+  geomorpho('vrm', 'vrm'), geomorpho('tpi', 'tpi'),
+  geomorpho('pcurv', 'pcurv'), geomorpho('tcurv', 'tcurv')
+]);
+
+var reliefHillslope = ee.Image.cat([
+  ee.Image(CURV_ASSET).select(CURV_BANDS, CURV_NAMES).multiply(CURV_SCALE),
+  geomorpho('cti', 'cti'), geomorpho('spi', 'spi'),
+  ee.Image(basePath + 'SC_MERIT-MIDSLOPE-POSITION').select('b1').rename('midSlope'),
+  ee.Image(basePath + 'SC_MERIT-VALLEY-DEPTH').select('b1').rename('valleydepth'),
+  meritHydro.select('hnd').rename('hand'),
+  terrainMS.select(['tpi_1000m', 'sd_1000m'])
+]);
+
+var reliefRegional = ee.Image.cat([
+  dem,
+  geomorpho('dev-magnitude', 'dev_magnitude'), geomorpho('dev-scale', 'dev_scale'),
+  geomorpho('rough-magnitude', 'rough_magnitude'), geomorpho('rough-scale', 'rough_scale'),
+  terrainMS.select(['tpi_5000m', 'sd_5000m', 'tpi_15000m', 'sd_15000m']),
+  meritHydro.select('upa').max(1e-4).log10().rename('log_drainage_area')   // km², log10
+]);
+
+// ============================================================================
+// 08. POSIÇÃO ESPACIAL – COORDENADAS GEOGRÁFICAS OBLÍQUAS (Møller et al., 2020)
+// ============================================================================
+
+// Uma banda por ângulo: OGC_θ = x·cos θ + y·sen θ, x e y em metros (EPSG:31982),
+// centrados no centroide do estado. Ângulos 0–150°.
+var utm = ee.Projection('EPSG:31982');
+var xy = ee.Image.pixelCoordinates(utm);
+var c0 = polygon.centroid(1000).transform(utm, 1).coordinates();
+var xc = xy.select('x').subtract(ee.Number(c0.get(0)));
+var yc = xy.select('y').subtract(ee.Number(c0.get(1)));
+var ogcs = ee.Image.cat([0, 30, 60, 90, 120, 150].map(function (a) {
+  var rad = a * Math.PI / 180;
+  return xc.multiply(Math.cos(rad)).add(yc.multiply(Math.sin(rad))).rename('OGC_' + a);
+}));
+
+// ============================================================================
+// 09. CONTEXTO (não preditoras): FORMAS DE TERRENO E UBR
+// ============================================================================
+
+var context = ee.Image.cat([
+  ee.Image(LANDFORM_ASSET).select(0).rename('lf_comp'),
+  ee.Image(UBR_ASSET).select(0).rename('ubr_cod')
+]);
+
+// ============================================================================
+// 10. EXPORTAÇÃO: MOSAICO ESTÁTICO + COLEÇÃO DINÂMICA (UM ANO POR IMAGEM)
+// ============================================================================
+
+var predPath = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/predictions/';
+// CRIAR antes (Assets > New > Image collection): predictions/dinamico_v024
+var dynPath = predPath + 'dinamico_v' + version + '/';
+
+var staticMosaic = ee.Image.cat([
+  soil, climate, minerals, reliefLocal, reliefHillslope, reliefRegional, ogcs, context
 ]).toFloat();
 
-Map.addLayer(
-  stoniness50.clip(polygon),
-  {min: 0, max: 100, palette: ['red', 'yellow', 'green']},
-  'Stoniness 50%',
-  false
-);
+var mapVeg = vegetationYear(MAP_YEAR);
 
-// ============================================================================
-// 08. BLACK SOIL (SOC-derived, see includeSocDerivedProducts)
-// ============================================================================
+print('Bandas do mosaico estático', staticMosaic.bandNames());
+print('Bandas dinâmicas (por ano)', mapVeg.bandNames());
 
-// FAO Global Black Soil map: black soils are defined from SOC content,
-// so this layer is SOC-derived. Kept at nearest-neighbour resampling.
-var blackSoil = ee.Image(
-  'projects/mapbiomas-workspace/SOLOS/COVARIAVEIS/FAO_2022_BLACKSOIL_1KM'
-).select(0).rename('blacksoil');
+Map.addLayer(staticMosaic.select('tmean'), {min: 10, max: 22, palette: ['2c7bb6', 'ffffbf', 'd7191c']}, 'tmean', false);
+Map.addLayer(staticMosaic.select('iron_oxide'), {min: 0.8, max: 2.5, palette: ['blue', 'white', 'red']}, 'Óxidos de ferro', false);
+Map.addLayer(mapVeg.select('ndvi'), {min: -0.2, max: 0.9, palette: ['brown', 'yellow', 'green']}, 'NDVI ' + MAP_YEAR, false);
+Map.addLayer(vegetationYear(1986).select('ndvi'), {min: -0.2, max: 0.9, palette: ['brown', 'yellow', 'green']}, 'NDVI 1986', false);
+// Anos 1985–1988: o acervo TM do USGS sobre o Brasil é esparso nesse período. Conferir
+// n_obs_landsat; pixels com 0–2 observações dão índices pouco confiáveis.
+Map.addLayer(vegetationYear(1986).select('n_obs_landsat'), {min: 0, max: 20, palette: ['red', 'yellow', 'green']}, 'Nº de observações 1986', false);
 
-// ============================================================================
-// 09. HIHYDROSOIL V2 - HYDROLOGICAL SOIL PROPERTIES
-// ============================================================================
-
-// HiHydroSoil v2 stores values as integers multiplied by 10000:
-// a 0.0001 scale factor is applied to recover physical units.
-// Weighted mean for 0-30 cm using the 0-5, 5-15 and 15-30 cm intervals.
-
-var hiHydroPath = 'projects/sat-io/open-datasets/HiHydroSoilv2_0/';
-var hiHydroScale = 0.0001;
-
-function loadHiHydroSoil(folder, prefix, outputName) {
-
-  var layer = function(depth) {
-    return bilinear(
-      ee.Image(hiHydroPath + folder + '/' + prefix + '_' + depth + '_M_250m')
-        .select(0)
-    );
-  };
-
-  return layer('0-5cm').multiply(1 / 6)
-    .add(layer('5-15cm').multiply(2 / 6))
-    .add(layer('15-30cm').multiply(3 / 6))
-    .multiply(hiHydroScale)
-    .rename(outputName)
-    .toFloat();
-
+if (EXPORT_STATIC) {
+  Export.image.toAsset({
+    image: staticMosaic,
+    description: 'container_estatico_v' + version,
+    assetId: predPath + 'container_estatico_v' + version,
+    crs: MERIT_CRS,
+    crsTransform: MERIT_TRANSFORM,
+    region: region,
+    maxPixels: 1e13,
+    pyramidingPolicy: {'.default': 'mean', 'lf_comp': 'mode', 'ubr_cod': 'mode'}
+  });
 }
 
-// Saturated water content (m3/m3).
-var wcSat = loadHiHydroSoil('wcsat', 'WCsat', 'wcsat');
-
-// Organic matter content (SOC-derived, see includeSocDerivedProducts).
-var ormc = loadHiHydroSoil('ormc', 'ORMC', 'ormc');
-
-var soilLayers = [
-  soilGrid,
-  clay,
-  sand,
-  silt,
-  stoniness,
-  wcSat
-];
-
-if (includeSocDerivedProducts) {
-  soilLayers.push(blackSoil);
-  soilLayers.push(ormc);
+if (EXPORT_DYNAMIC) {
+  SAMPLE_YEARS.concat(SAMPLE_YEARS.indexOf(MAP_YEAR) < 0 ? [MAP_YEAR] : []).forEach(function (y) {
+    Export.image.toAsset({
+      image: vegetationYear(y),
+      description: 'dinamico_v' + version + '_' + y,
+      assetId: dynPath + 'veg_' + y,
+      crs: MERIT_CRS,
+      crsTransform: MERIT_TRANSFORM,
+      region: region,
+      maxPixels: 1e13
+    });
+  });
 }
-
-var soilCovariates = ee.Image.cat(soilLayers);
-
-print('Soil covariates', soilCovariates);
-
-// ============================================================================
-// 10. CLIMATE - TERRACLIMATE
-// ============================================================================
-
-// Long-term climate normals: 1991-2020.
-// TerraClimate native spatial resolution is approximately 4.6 km.
-
-// Apply scale factors and bilinear resampling.
-function scaleClimate(image) {
-
-  var temperature = image.select(['tmmn', 'tmmx'])
-    .multiply(0.1);
-
-  var waterBalance = image.select([
-    'aet', 'def', 'pet', 'soil'
-  ]).multiply(0.1);
-
-  var vaporPressureDeficit = image.select('vpd')
-    .multiply(0.01);
-
-  var pdsi = image.select('pdsi')
-    .multiply(0.01);
-
-  return bilinear(
-    image
-      .addBands(temperature, null, true)
-      .addBands(waterBalance, null, true)
-      .addBands(vaporPressureDeficit, null, true)
-      .addBands(pdsi, null, true)
-  );
-
-}
-
-var climateCollection = ee.ImageCollection(
-  'IDAHO_EPSCOR/TERRACLIMATE'
-)
-  .filterDate(
-    climateStartYear + '-01-01',
-    (climateEndYear + 1) + '-01-01'
-  )
-  .map(scaleClimate);
-
-// Annual climate statistics.
-// Exact linear dependencies of V023 were removed:
-//   tmean = (tmin + tmax) / 2  -> exported as tmean and trange (tmax - tmin);
-//   def   = pet - aet          -> climatic_deficit removed (pet and aet kept).
-var climateYears = ee.List.sequence(
-  climateStartYear,
-  climateEndYear
-);
-
-var annualClimate = ee.ImageCollection.fromImages(
-  climateYears.map(function(year) {
-
-    year = ee.Number(year);
-
-    var annual = climateCollection.filterDate(
-      ee.Date.fromYMD(year, 1, 1),
-      ee.Date.fromYMD(year.add(1), 1, 1)
-    );
-
-    var precipitation = annual.select('pr')
-      .sum()
-      .rename('precipitation');
-
-    var pet = annual.select('pet')
-      .sum()
-      .rename('pet');
-
-    var aet = annual.select('aet')
-      .sum()
-      .rename('aet');
-
-    var tmin = annual.select('tmmn').mean();
-    var tmax = annual.select('tmmx').mean();
-
-    var tmean = tmin.add(tmax)
-      .divide(2)
-      .rename('tmean');
-
-    var trange = tmax.subtract(tmin)
-      .rename('trange');
-
-    var soilMoisture = annual.select('soil')
-      .mean()
-      .rename('soil_moisture');
-
-    var vpd = annual.select('vpd')
-      .mean()
-      .rename('vpd');
-
-    var pdsi = annual.select('pdsi')
-      .mean()
-      .rename('pdsi');
-
-    return ee.Image.cat([
-      precipitation,
-      tmean,
-      trange,
-      pet,
-      aet,
-      soilMoisture,
-      vpd,
-      pdsi
-    ]).set('year', year);
-
-  })
-);
-
-// Mean annual values across the climatological period.
-var climate = annualClimate.mean().toFloat();
-
-// Monthly precipitation climatology.
-var climateMonths = ee.List.sequence(1, 12);
-
-var monthlyPrecipitation = ee.ImageCollection.fromImages(
-  climateMonths.map(function(month) {
-
-    return climateCollection
-      .filter(ee.Filter.calendarRange(month, month, 'month'))
-      .select('pr')
-      .mean()
-      .rename('monthly_precip');
-
-  })
-);
-
-// Precipitation seasonality (coefficient of variation, %; WorldClim BIO15).
-var precipitationSeasonality = monthlyPrecipitation
-  .reduce(ee.Reducer.stdDev())
-  .divide(
-    monthlyPrecipitation.mean()
-  )
-  .multiply(100)
-  .rename('precip_seasonality')
-  .toFloat();
-
-climate = climate.addBands(precipitationSeasonality);
-
-print('Climate covariates', climate);
-
-// ============================================================================
-// 11. GEOMORPHOMETRIC VARIABLES
-// ============================================================================
-
-// MERIT DEM (3 arc-second, ~90 m).
-var dem = ee.Image('MERIT/DEM/v1_0_3')
-  .select('dem')
-  .rename('elevation');
-
-// Terrain derivatives are computed on the native DEM grid. Without the
-// reprojection, ee.Terrain would run on the 30 m export grid over a
-// nearest-neighbour upsampled 90 m DEM, producing zero slope inside each
-// 90 m block and spurious steps at block edges.
-var demNative = dem.reproject(dem.projection());
-
-// Slope in degrees (native grid). The percent version exported in V023
-// was a monotonic transform of the same variable and was removed.
-var slopeDegreesNative = ee.Terrain.slope(demNative)
-  .rename('slope_deg');
-
-// Raw aspect (0-360 degrees, circular) was removed: it is represented by
-// aspect_cos / aspect_sin and eastness / northness from Geomorpho90m.
-
-// Curvature.
-var curvatureImage = ee.Image(
-  'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/Brasil_Cur_' + curvature + '_SC'
-);
-
-var curvatureA = curvatureImage.select('b1')
-  .multiply(100000)
-  .rename('long_convexity');
-
-var curvatureB = curvatureImage.select('b2')
-  .multiply(100000)
-  .rename('cross_sectional');
-
-// Existing topographic position variables.
-var midSlope = ee.Image(
-  'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/SC_MERIT-MIDSLOPE-POSITION'
-).select('b1').rename('midSlope');
-
-var valleyDepth = ee.Image(
-  'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/SC_MERIT-VALLEY-DEPTH'
-).select('b1').rename('valleydepth');
-
-// Geomorpho90m layers (derived from MERIT DEM).
-// The mosaic receives the projection of the source tiles so that
-// bilinear resampling is performed from the native 90 m grid.
-function getGeomorpho(name, outputName) {
-
-  var collection = ee.ImageCollection(
-    'projects/sat-io/open-datasets/Geomorpho90m/' + name
-  );
-
-  return collection.mosaic()
-    .setDefaultProjection(collection.first().projection())
-    .select('b1')
-    .rename(outputName);
-
-}
-
-var geomorphometric = ee.Image.cat([
-
-  dem,
-  slopeDegreesNative,
-  curvatureA,
-  curvatureB,
-  midSlope,
-  valleyDepth,
-
-  getGeomorpho('aspect-cosine', 'aspect_cos'),
-  getGeomorpho('aspect-sine', 'aspect_sin'),
-  getGeomorpho('eastness', 'eastness'),
-  getGeomorpho('northness', 'northness'),
-  getGeomorpho('convergence', 'convergence'),
-
-  getGeomorpho('spi', 'spi'),
-  getGeomorpho('cti', 'cti'),
-
-  getGeomorpho('dx', 'dx'),
-  getGeomorpho('dy', 'dy'),
-  getGeomorpho('dxx', 'dxx'),
-  getGeomorpho('dxy', 'dxy'),
-  getGeomorpho('dyy', 'dyy'),
-
-  getGeomorpho('pcurv', 'pcurv'),
-  getGeomorpho('tcurv', 'tcurv'),
-
-  getGeomorpho('elev-stdev', 'elev_stdev'),
-  getGeomorpho('vrm', 'vrm'),
-  getGeomorpho('roughness', 'roughness'),
-  getGeomorpho('tri', 'tri'),
-  getGeomorpho('tpi', 'tpi'),
-
-  getGeomorpho('dev-magnitude', 'dev_magnitude'),
-  getGeomorpho('dev-scale', 'dev_scale'),
-  getGeomorpho('rough-magnitude', 'rough_magnitude'),
-  getGeomorpho('rough-scale', 'rough_scale')
-
-]).resample('bilinear').toFloat();
-
-print('Geomorphometric covariates', geomorphometric);
-
-// ============================================================================
-// 12. HYDROLOGICAL VARIABLES - MERIT HYDRO
-// ============================================================================
-
-// MERIT Hydro native resolution: 3 arc-second (~90 m), same grid as MERIT DEM.
-var meritHydro = ee.Image('MERIT/Hydro/v1_0_1');
-var hydroProjection = meritHydro.select('upa').projection();
-
-// Height Above Nearest Drainage.
-var hand = meritHydro.select('hnd')
-  .rename('hand')
-  .resample('bilinear')
-  .toFloat();
-
-// Upstream drainage area in km2.
-var drainageArea = meritHydro.select('upa')
-  .rename('drainage_area')
-  .toFloat();
-
-// Topographic Wetness Index, computed entirely on the native MERIT grid.
-// TWI = ln(specific catchment area / tan(slope)).
-// Specific catchment area = upstream area / flow width, with the flow width
-// taken as the true cell size at each latitude (sqrt of the pixel area)
-// instead of the constant 92.77 m used in V023 (~83 m E-W at 27 S).
-var cellWidth = ee.Image.pixelArea()
-  .reproject(hydroProjection)
-  .sqrt();
-
-var specificCatchmentArea = drainageArea
-  .multiply(1e6)
-  .divide(cellWidth);
-
-var slopeTangent = slopeDegreesNative
-  .multiply(Math.PI / 180)
-  .tan()
-  .max(0.001);
-
-var twi = specificCatchmentArea
-  .divide(slopeTangent)
-  .log()
-  .reproject(hydroProjection)
-  .rename('twi')
-  .toFloat();
-
-var hydrology = ee.Image.cat([
-  hand,
-  drainageArea,
-  twi
-]);
-
-print('Hydrological covariates', hydrology);
-
-Map.addLayer(
-  hand.clip(polygon),
-  {min: 0, max: 100, palette: ['blue', 'cyan', 'yellow', 'red']},
-  'HAND',
-  false
-);
-
-Map.addLayer(
-  twi.clip(polygon),
-  {min: 2, max: 20, palette: ['yellow', 'orange', 'blue']},
-  'TWI',
-  false
-);
-
-// ============================================================================
-// 13. LAND USE AND LAND COVER
-// ============================================================================
-
-// MapBiomas Collection 11 - reference year 1997 (categorical, nearest).
-var landUse = ee.Image(
-  'projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v3'
-)
-  .select('classification_1997')
-  .rename('lulc');
-
-// ============================================================================
-// 14. SPATIAL POSITION VARIABLES - OBLIQUE GEOGRAPHIC COORDINATES (OGC)
-// ============================================================================
-
-// OGCs (Moller et al., 2020): the projected coordinate is rotated over
-// a set of angles in [0, 180). Only the rotated x coordinate is kept for
-// each angle: in V023 the rotated y coordinate duplicated another band
-// (OGC_Y_a = OGC_X_(a+90), or its negative), yielding 6 redundant bands.
-
-var projection = ee.Projection(exportCrs);
-
-// Projected coordinates in metres.
-var coordinates = ee.Image.pixelCoordinates(projection);
-
-// Center coordinates on the study area centroid.
-var centroidCoordinates = polygon.centroid(1, projection).coordinates();
-
-var x0 = ee.Number(centroidCoordinates.get(0));
-var y0 = ee.Number(centroidCoordinates.get(1));
-
-var x = coordinates.select('x').subtract(x0);
-var y = coordinates.select('y').subtract(y0);
-
-// Rotation angles (degrees).
-var angles = [0, 30, 60, 90, 120, 150];
-
-var ogcImages = angles.map(function(angle) {
-
-  var radians = angle * Math.PI / 180;
-
-  return x.multiply(Math.cos(radians))
-    .add(y.multiply(Math.sin(radians)))
-    .rename('OGC_' + angle);
-
-});
-
-var ogcs = ee.Image.cat(ogcImages).toFloat();
-
-print('Spatial position variables', ogcs);
-
-// ============================================================================
-// 15. FINAL COVARIATE STACK
-// ============================================================================
-
-var container = ee.Image.cat([
-  spectralMosaic,
-  mineralIndices,
-  soilCovariates,
-  climate,
-  geomorphometric,
-  hydrology,
-  landUse,
-  ogcs
-])
-  .toFloat()
-  .clip(polygon);
-
-print('FINAL CONTAINER V' + version, container);
-print('Number of covariates', container.bandNames().size());
-print('Covariate names', container.bandNames());
-
-// ============================================================================
-// 16. VISUALIZATION
-// ============================================================================
-
-Map.addLayer(
-  container.select('ndvi'),
-  {min: -0.2, max: 0.9, palette: ['brown', 'yellow', 'green']},
-  'NDVI',
-  false
-);
-
-Map.addLayer(
-  container.select('clay_fraction'),
-  {min: 0, max: 80, palette: ['white', 'orange', 'brown']},
-  'Clay fraction 0-30 cm',
-  false
-);
-
-Map.addLayer(
-  container.select('precipitation'),
-  {min: 1000, max: 2500, palette: ['yellow', 'cyan', 'blue']},
-  'Mean annual precipitation',
-  false
-);
-
-Map.addLayer(
-  container.select('slope_deg'),
-  {min: 0, max: 40, palette: ['white', 'orange', 'brown']},
-  'Slope (degrees)',
-  false
-);
-
-Map.addLayer(
-  container.select('twi'),
-  {min: 2, max: 20, palette: ['yellow', 'orange', 'blue']},
-  'TWI final',
-  false
-);
-
-// ============================================================================
-// 17. EXPORT TO ASSET
-// ============================================================================
-
-var outputPath =
-  'projects/ee-babecsilva/assets/UNB-DOUTORADO/predictions/';
-
-var pyramidingPolicy = {
-  '.default': 'mean',
-  'lulc': 'mode',
-  'bare_obs_count': 'mode'
-};
-
-if (includeSocDerivedProducts) {
-  pyramidingPolicy.blacksoil = 'mode';
-}
-
-Export.image.toAsset({
-  image: container,
-  description: 'container_v' + version,
-  assetId: outputPath + 'container_v' + version,
-  pyramidingPolicy: pyramidingPolicy,
-  region: exportRegion,
-  crs: exportCrs,
-  scale: exportScale,
-  maxPixels: 1e13
-});
