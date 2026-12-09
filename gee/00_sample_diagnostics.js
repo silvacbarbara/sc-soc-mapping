@@ -8,14 +8,15 @@
  *
  * @description
  *   Diagnóstico das amostras de estoque de COS (g m⁻², 0–30 cm) antes de montar a matriz de
- *   treinamento: estrutura do asset, valores ausentes, locais com mais de um registro
- *   (camadas de um mesmo perfil, duplicatas ou reamostragens), precisão das coordenadas,
+ *   treinamento: estrutura do asset, valores ausentes, profundidade das amostras, locais com
+ *   mais de um registro (camadas de um mesmo perfil, duplicatas ou reamostragens), precisão
+ *   das coordenadas,
  *   distribuição do estoque por ano de coleta e por levantamento (dataset), e cruzamento
  *   com UBR e formas de terreno. Exporta duas tabelas para o Drive (análise no notebook):
  *   uma por registro e outra por local.
  *
  *   Unidades de análise:
- *     registro – uma linha do asset (pode ser uma camada de um perfil);
+ *     registro – uma linha do asset: uma amostra numa profundidade ('profundidade');
  *     local    – coordenada única (chave a 5 casas decimais, ~1 m).
  *   Estatísticas por registro dão peso maior a locais com vários registros; por isso o
  *   resumo do estoque é mostrado nas duas unidades.
@@ -36,9 +37,7 @@ var F_STOCK = 'carbono_gm2'; // estoque de COS 0–30 cm (g m⁻²)
 var F_YEAR = 'ano';          // ano de coleta
 var F_DATASET = 'id';        // levantamento de origem
 
-// Campos de profundidade (cm). Deixe null se o asset não tiver
-var F_DEPTH_TOP = null;       // ex.: 'profundidade_inicial'
-var F_DEPTH_BOTTOM = null;    // ex.: 'profundidade_final'
+var F_DEPTH = 'profundidade'; // profundidade da amostra (número ou intervalo; ver bloco 03)
 
 // Distância (m) além do limite estadual em que pontos fora do polígono são tratados como
 // imprecisão de coordenada no litoral/divisa, e não como pontos de outro estado.
@@ -74,18 +73,40 @@ var missing = function (field) {
 print('Registros sem estoque', missing(F_STOCK));
 print('Registros sem ano', missing(F_YEAR));
 print('Registros sem levantamento', missing(F_DATASET));
+print('Registros sem profundidade', missing(F_DEPTH));
 print('Registros com estoque <= 0', samples.filter(ee.Filter.lte(F_STOCK, 0)).size());
 
-var requiredFields = [F_STOCK, F_YEAR, F_DATASET];
-if (F_DEPTH_TOP) requiredFields.push(F_DEPTH_TOP);
-if (F_DEPTH_BOTTOM) requiredFields.push(F_DEPTH_BOTTOM);
-
 // Registros completos: base de todos os blocos seguintes.
-var valid = samples.filter(ee.Filter.notNull(requiredFields));
+var valid = samples.filter(ee.Filter.notNull([F_STOCK, F_YEAR, F_DATASET, F_DEPTH]));
 print('Registros completos (usados daqui em diante)', valid.size());
 
 // ============================================================================
-// 03. COORDENADAS: CHAVES DE LOCAL E PRECISÃO
+// 03. PROFUNDIDADE
+// ============================================================================
+
+// Tipo do campo: Number (ex.: 10, 20, 30) ou String (ex.: '0-10'). Os demais blocos
+// funcionam com os dois tipos.
+print('Tipo do campo profundidade', ee.Algorithms.ObjectType(valid.first().get(F_DEPTH)));
+print('Registros por profundidade', valid.aggregate_histogram(F_DEPTH));
+
+// Se 'estoque' é o estoque 0–30 cm do perfil, ele não deveria mudar de forma sistemática
+// com a profundidade. Se a mediana cai com a profundidade, cada registro é o estoque de
+// uma camada, e o estoque 0–30 cm do local é a soma das camadas.
+print('Estoque por profundidade (mediana, p25, p75 e n)', valid.reduceColumns(
+  ee.Reducer.median()
+    .combine(ee.Reducer.percentile([25, 75]), null, true)
+    .combine(ee.Reducer.count(), null, true)
+    .group({groupField: 1, groupName: 'profundidade'}),
+  [F_STOCK, F_DEPTH]));
+
+// Os levantamentos usam a mesma convenção de profundidade?
+var depthLabel = function (f) { return ee.String.encodeJSON(f.get(F_DEPTH)); };
+print('Profundidade | levantamento', valid.map(function (f) {
+  return f.set('prof_dataset', depthLabel(f).cat(' | ').cat(ee.String(f.get(F_DATASET))));
+}).aggregate_histogram('prof_dataset'));
+
+// ============================================================================
+// 04. COORDENADAS: CHAVES DE LOCAL E PRECISÃO
 // ============================================================================
 
 // Número de casas decimais: menor k (0–6) tal que x·10^k é inteiro; 7 indica mais de 6.
@@ -143,7 +164,7 @@ print('Casas decimais das coordenadas (frequência)', samplesK.aggregate_histogr
 // não sustentam covariáveis de 30–90 m (relevo) no pixel exato.
 
 // ============================================================================
-// 04. LOCAIS COM MAIS DE UM REGISTRO: CAMADAS, DUPLICATAS OU REAMOSTRAGENS
+// 05. LOCAIS COM MAIS DE UM REGISTRO: CAMADAS (PROFUNDIDADE), DUPLICATAS OU REAMOSTRAGENS
 // ============================================================================
 
 // Um registro por local + lista de todos os registros do local.
@@ -160,23 +181,33 @@ var locations = ee.FeatureCollection(locJoin).map(function (loc) {
   var nAnos = recs.aggregate_count_distinct(F_YEAR);
   var nDatasets = recs.aggregate_count_distinct(F_DATASET);
   var nEstoques = recs.aggregate_count_distinct(F_STOCK);
-  var nProf = F_DEPTH_TOP ? recs.aggregate_count_distinct(F_DEPTH_TOP) : ee.Number(1);
+  var nProf = recs.aggregate_count_distinct(F_DEPTH);
+
+  // Maior nº de registros numa mesma profundidade do local: > 1 indica repetição
+  // (duplicata, reamostragem ou réplica) além das camadas.
+  var maxPorProf = ee.Number(ee.Dictionary(recs.aggregate_histogram(F_DEPTH))
+    .values().reduce(ee.Reducer.max()));
+
+  // Profundidades presentes no local, ordenadas (texto JSON, ex.: [10,20,30]).
+  var profundidades = ee.String.encodeJSON(recs.aggregate_array(F_DEPTH).distinct().sort());
 
   // Classificação do local (na ordem de prioridade):
-  //   unico                       – um registro;
-  //   perfil_multicamada          – profundidades distintas: camadas de um perfil;
-  //   duplicata_exata             – mesmo valor de estoque repetido;
-  //   reamostragem_temporal       – anos distintos (mesmo ponto revisitado);
-  //   mesmo_ano_levantamentos     – mesmo ano, levantamentos distintos (provável compilação);
-  //   mesmo_ano_mesmo_levantamento – repetições/réplicas dentro do mesmo levantamento.
+  //   unico                         – um registro;
+  //   perfil_multicamada            – profundidades distintas, uma amostra por profundidade;
+  //   multicamada_com_repeticao     – profundidades distintas e alguma profundidade repetida;
+  //   duplicata_exata               – mesma profundidade, mesmo valor de estoque;
+  //   reamostragem_temporal         – mesma profundidade, anos distintos;
+  //   mesmo_ano_levantamentos       – mesma profundidade e ano, levantamentos distintos;
+  //   mesmo_ano_mesmo_levantamento  – mesma profundidade, ano e levantamento (réplicas).
   var tipo = ee.Algorithms.If(n.eq(1), 'unico',
-    ee.Algorithms.If(nProf.gt(1), 'perfil_multicamada',
+    ee.Algorithms.If(nProf.gt(1),
+      ee.Algorithms.If(maxPorProf.gt(1), 'multicamada_com_repeticao', 'perfil_multicamada'),
       ee.Algorithms.If(nEstoques.eq(1), 'duplicata_exata',
         ee.Algorithms.If(nAnos.gt(1), 'reamostragem_temporal',
           ee.Algorithms.If(nDatasets.gt(1), 'mesmo_ano_levantamentos',
             'mesmo_ano_mesmo_levantamento')))));
 
-  var props = {
+  return ee.Feature(loc.geometry(), {
     coord_key: loc.get('coord_key'),
     lon: loc.get('lon'),
     lat: loc.get('lat'),
@@ -185,57 +216,42 @@ var locations = ee.FeatureCollection(locJoin).map(function (loc) {
     n_anos: nAnos,
     n_datasets: nDatasets,
     n_profundidades: nProf,
+    max_registros_por_prof: maxPorProf,
+    profundidades: profundidades,
     ano_min: recs.aggregate_min(F_YEAR),
     ano_max: recs.aggregate_max(F_YEAR),
     estoque_min: recs.aggregate_min(F_STOCK),
     estoque_max: recs.aggregate_max(F_STOCK),
     estoque_mediana: recs.reduceColumns(ee.Reducer.median(), [F_STOCK]).get('median'),
     tipo_local: tipo
-  };
-
-  if (F_DEPTH_TOP && F_DEPTH_BOTTOM) {
-    // Cobertura do perfil: as camadas precisam cobrir 0–30 cm para somar o estoque.
-    props.prof_min = recs.aggregate_min(F_DEPTH_TOP);
-    props.prof_max = recs.aggregate_max(F_DEPTH_BOTTOM);
-    props.cobre_0_30 = ee.Number(recs.aggregate_min(F_DEPTH_TOP)).lte(0)
-      .and(ee.Number(recs.aggregate_max(F_DEPTH_BOTTOM)).gte(30));
-  }
-
-  return ee.Feature(loc.geometry(), props);
+  });
 });
 
 print('Locais por tipo', locations.aggregate_histogram('tipo_local'));
 print('Locais por nº de registros', locations.aggregate_histogram('n_registros'));
+print('Locais por nº de profundidades', locations.aggregate_histogram('n_profundidades'));
+// Combinações de profundidade por local: mostra quais conjuntos de camadas existem
+// (ex.: [0-10,10-20,20-30] completo vs. perfis com camadas faltando).
+print('Combinações de profundidade por local', locations.aggregate_histogram('profundidades'));
 
-// Divergência do estoque entre registros de um mesmo local (exceto camadas, que
-// naturalmente diferem): amplitude relativa = (máx − mín) / mediana.
+// Locais de profundidade única: o estoque varia entre registros repetidos?
+// Amplitude relativa = (máx − mín) / mediana.
 var repeated = locations
   .filter(ee.Filter.gt('n_registros', 1))
-  .filter(ee.Filter.neq('tipo_local', 'perfil_multicamada'))
+  .filter(ee.Filter.eq('n_profundidades', 1))
   .map(function (f) {
     var amp = ee.Number(f.get('estoque_max')).subtract(f.get('estoque_min'))
       .divide(ee.Number(f.get('estoque_mediana')).max(1e-6));
     return f.set('amplitude_relativa', amp);
   });
-print('Locais repetidos (não multicamada): amplitude relativa do estoque',
+print('Repetições numa só profundidade: amplitude relativa do estoque',
   repeated.reduceColumns(
     ee.Reducer.median().combine(ee.Reducer.percentile([75, 95]), null, true)
       .combine(ee.Reducer.max(), null, true),
     ['amplitude_relativa']));
 
-if (F_DEPTH_TOP && F_DEPTH_BOTTOM) {
-  var intervals = samplesK.map(function (f) {
-    return f.set('intervalo', ee.Number(f.get(F_DEPTH_TOP)).format('%.0f')
-      .cat('-').cat(ee.Number(f.get(F_DEPTH_BOTTOM)).format('%.0f')));
-  });
-  print('Intervalos de profundidade (cm)', intervals.aggregate_histogram('intervalo'));
-  print('Perfis multicamada que cobrem 0–30 cm',
-    locations.filter(ee.Filter.eq('tipo_local', 'perfil_multicamada'))
-      .aggregate_histogram('cobre_0_30'));
-}
-
 // ============================================================================
-// 05. ESTOQUE: RESUMO GERAL, POR ANO E POR LEVANTAMENTO
+// 06. ESTOQUE: RESUMO GERAL, POR ANO E POR LEVANTAMENTO
 // ============================================================================
 
 var statsReducer = ee.Reducer.count()
@@ -246,13 +262,19 @@ var statsReducer = ee.Reducer.count()
   .combine(ee.Reducer.percentile([1, 5, 25, 75, 95, 99]), null, true);
 
 print('Estoque (g m⁻²): resumo por registro', samplesK.reduceColumns(statsReducer, [F_STOCK]));
-// Por local usa a mediana dos registros. Só é o estoque 0–30 cm do local quando os
-// registros não são camadas (sem F_DEPTH_*); para perfis multicamada, somar as camadas.
-print('Estoque (g m⁻²): resumo por local (mediana dos registros)',
-  locations.reduceColumns(statsReducer, ['estoque_mediana']));
+// Por local: só locais com uma profundidade, onde a mediana dos registros representa o
+// local. Em locais multicamada a mediana mistura camadas e não tem significado; o valor
+// do local depende de como 'estoque' se relaciona com a profundidade (bloco 03).
+print('Estoque (g m⁻²): resumo por local de profundidade única (mediana dos registros)',
+  locations.filter(ee.Filter.eq('n_profundidades', 1))
+    .reduceColumns(statsReducer, ['estoque_mediana']));
 
 print('Registros por ano', samplesK.aggregate_histogram(F_YEAR));
 print('Registros por grupo de ano', samplesK.aggregate_histogram('grupo_ano'));
+// A convenção de profundidade mudou ao longo do tempo?
+print('Grupo de ano | profundidade', samplesK.map(function (f) {
+  return f.set('ano_prof', ee.String(f.get('grupo_ano')).cat(' | ').cat(depthLabel(f)));
+}).aggregate_histogram('ano_prof'));
 print('Estoque por ano (mediana e n)', samplesK.reduceColumns(
   ee.Reducer.median().combine(ee.Reducer.count(), null, true).group({groupField: 1, groupName: 'ano'}),
   [F_STOCK, F_YEAR]));
@@ -270,7 +292,7 @@ var yearDataset = samplesK.map(function (f) {
 print('Combinações ano | levantamento', yearDataset.aggregate_histogram('ano_dataset'));
 
 // ============================================================================
-// 06. CRUZAMENTO COM UBR E FORMAS DE TERRENO
+// 07. CRUZAMENTO COM UBR E FORMAS DE TERRENO
 // ============================================================================
 
 var ubr = ee.Image(UBR_ASSET).select(0).rename('ubr_cod');
@@ -304,7 +326,7 @@ var cross = samplesC.filter(ee.Filter.notNull(['ubr_cod'])).map(function (f) {
 print('Grupo de ano × UBR', cross.aggregate_histogram('ano_ubr'));
 
 // ============================================================================
-// 07. MAPA
+// 08. MAPA
 // ============================================================================
 
 var palette = {'<=1990': 'e41a1c', '1991-2000': '377eb8', '2001-2010': '4daf4a',
@@ -318,7 +340,7 @@ Map.addLayer(locations.filter(ee.Filter.gt('n_registros', 1)), {color: 'ffff00'}
 Map.addLayer(ubr.clip(area).randomVisualizer(), {}, 'UBR', false);
 
 // ============================================================================
-// 08. EXPORTAÇÃO PARA O DRIVE (análise no notebook)
+// 09. EXPORTAÇÃO PARA O DRIVE (análise no notebook)
 // ============================================================================
 
 // Por registro. coord_key identifica o local: use-o como grupo na validação cruzada

@@ -1,54 +1,42 @@
-# 01 — Covariáveis ambientais: alterações V023 → V024
+# 01 — Covariáveis ambientais: notas da V024
 
 Script: `gee/01_environmental_covariates.js` (Google Earth Engine, JavaScript).
-Saída: `projects/ee-babecsilva/assets/UNB-DOUTORADO/predictions/container_v024`.
 
-A versão foi incrementada para não sobrescrever o asset `container_v023`.
+## Estrutura
 
-## Erros que alteravam valores
+| Saída | Conteúdo |
+|-------|----------|
+| `predictions/container_estatico_v024` | Solo, clima, minerais, relevo (local, vertente, regional), OGC, contexto |
+| `predictions/dinamico_v024/veg_<ano>` | Índices de vegetação por ano de coleta (Landsat ano ± 1) |
 
-| # | Seção | Problema na V023 | Correção na V024 |
-|---|-------|------------------|------------------|
-| 1 | 11, 12 | `ee.Terrain.slope/aspect` rodava na grade de exportação de 30 m sobre o MERIT DEM (90 m) reamostrado por vizinho mais próximo: declividade zero dentro de cada bloco de 90 m e degraus nas bordas. O TWI herdava o problema. | Derivadas calculadas na grade nativa (`dem.reproject(dem.projection())`), depois reamostradas bilinearmente para 30 m. |
-| 2 | 14 | OGC: para cada ângulo eram exportados X e Y rotacionados, mas `Y_a = X_(a+90)` (ou o negativo). 6 das 12 bandas eram duplicatas exatas. | Apenas a coordenada x rotacionada por ângulo, como em Møller et al. (2020): `OGC_0 … OGC_150` (6 bandas). |
-| 3 | 14 | Coordenadas obtidas por índice de pixel × 30 numa projeção `atScale`, sem garantia de alinhamento com a grade exportada. | `ee.Image.pixelCoordinates(EPSG:31982)` fornece metros diretamente. |
-| 4 | 17 | Exportação sem `crs` (saía em EPSG:4326), inconsistente com a projeção usada nas OGCs. | `crs: 'EPSG:31982'` (SIRGAS 2000 / UTM 22S). |
-| 5 | 09 | HiHydroSoil v2 é armazenado como inteiro × 10000; o fator de escala não era aplicado. | Fator 0,0001 aplicado (wcsat em m³/m³). **Conferir** no catálogo awesome-gee-community-catalog. |
-| 6 | 12 | TWI usava largura de célula fixa de 92,77 m; a 27° S a largura E-O do pixel de 3″ é ~83 m. | Largura = √(área do pixel) na grade nativa do MERIT Hydro; TWI calculado inteiramente nessa grade. |
-| 7 | 04 | `bare_obs_count` ficava mascarado (NA) onde não havia observação de solo exposto. | `unmask(0)`: 0 identifica pixels preenchidos com o composto geral. |
+- **Grade:** MERIT DEM, 3″ (~90 m), EPSG:4326, `crsTransform` do MERIT.
+- **Treinamento:** o mosaico estático mais a imagem do ano de coleta de cada amostra.
+- **Mapa:** o mosaico estático mais a imagem de `MAP_YEAR`.
 
-## Redundâncias removidas (variáveis idênticas ou transformações exatas)
+## Decisões em relação à V023
 
-| Removida | Motivo |
-|----------|--------|
-| `carbonate_proxy` | Fórmula idêntica a `clay_minerals` (SWIR1/SWIR2). O OLI não tem banda que resolva a feição de carbonato. |
-| `hydroxyl_index` | Diferença normalizada das mesmas bandas: transformação monotônica de `clay_minerals`. |
-| `slope` (%) | Transformação monotônica de `slope_deg`. |
-| `aspect` (graus) | Variável circular (0 = 360) e já representada por `aspect_cos`, `aspect_sin`, `eastness`, `northness`. |
-| `tmin`, `tmax` | `tmean = (tmin+tmax)/2` exatamente. Substituídas por `tmean` e `trange` (= tmax − tmin), mesma informação sem dependência linear. |
-| `climatic_deficit` | No TerraClimate `def = pet − aet` por construção. Mantidos `pet` e `aet`. |
-| `OGC_Y_*` | Ver erro 2. |
+- **Covariáveis derivadas de COS:** `soc`, `ormc` e `blacksoil` foram removidas, porque tornam o modelo circular em relação ao alvo.
+- **Variáveis redundantes:** foram removidos `carbonate_proxy`, `hydroxyl_index`, o aspecto em graus, `tmin`/`tmax` e `climatic_deficit`. A banda `slope` fica só em %, e as OGC só com a coordenada x rotacionada.
+- **Clima:** passou a ser o WorldClim V1 (1960–1990), com `tmean`, `temp_range`, `precipitation` e `precip_seasonality`.
+- **Vegetação dinâmica:** uma imagem por ano de coleta. O TM e o ETM+ são harmonizados ao OLI com os coeficientes OLS de Roy et al. (2016), aplicados também ao TM por aproximação.
+- **Índices minerais:** só usam solo exposto do Landsat 8/9 entre 2013 e 2024 (NDVI < 0,25 e NBR2 < 0,075, com pelo menos 3 observações). Pixels sem observação suficiente ficam sem valor, em vez de serem preenchidos com vegetação.
+- **Relevo:** organizado por escala, com a adição de `terreno_multiescala_v1` (TPI e SD em 1, 5 e 15 km) e das curvaturas mínima e máxima.
 
-Remover dependências exatas não altera muito a acurácia de RF/XGBoost, mas altera a **importância das variáveis**, porque ela fica dividida entre as cópias. Isso pesa numa qualificação sobre relações solo–relevo.
+## Correções feitas na revisão da V024
 
-## Circularidade com o alvo (decisão metodológica)
+| # | Problema | Correção |
+|---|----------|----------|
+| 1 | `prep()` devolvia uma imagem sem propriedades, porque a álgebra de imagens descarta os metadados. O `filterDate('1999-01-01','2003-05-31')` aplicado depois ao ETM+ eliminava todas as cenas do Landsat 7. | `copyProperties(image, ['system:time_start', ...])` |
+| 2 | Landsat, SoilGrids gap-fill e MapBiomas Solo (30 m) eram exportados na grade de 90 m por vizinho mais próximo, ou seja, 1 de ~9 pixels. | `reduceResolution(mean)` para a grade do MERIT (`toMeritGrid`). Os compostos recebem a projeção UTM 22 a 30 m antes da agregação. |
+| 3 | O fator de escala do HiHydroSoil v2 (× 0,0001) não era aplicado. | Fator aplicado (m³/m³). **Conferir** no catálogo. |
+| 4 | Não havia conferência entre os anos do asset e `SAMPLE_YEARS`. | Bloco 01b: imprime os anos do asset que faltam na lista (a lista impressa deve sair vazia). |
+| 5 | As imagens dinâmicas não tinham `system:time_start`. | Data definida em 1º de julho do ano, o que permite usar `filterDate` no script 02. |
+| 6 | A máscara do Landsat não cobria fill, saturação nem reflectância fora de [0, 1]. | Bit 0 do `QA_PIXEL`, `QA_RADSAT` e faixa válida incluídos. |
+| 7 | `bare_obs_count` ficava sem valor onde não havia observação de solo exposto. | `unmask(0)` |
 
-`soc` (SoilGrids), `ormc` (HiHydroSoil, derivado do SOC do SoilGrids) e `blacksoil` (FAO, solo preto definido por teor de COS) são predições ou definições do próprio COS. Como covariáveis, tendem a dominar a importância e a esconder o efeito do relevo e do material de origem.
+## Pontos a acompanhar no script 02
 
-Na V024 ficam **fora por padrão** (`includeSocDerivedProducts = false`). Para um experimento comparativo, com e sem elas, basta mudar o parâmetro para `true`.
-
-## Outros ajustes
-
-- Landsat: a máscara passou a incluir o bit de fill e `QA_RADSAT`. Reflectâncias fora de [0, 1] após a escala também são mascaradas. `filterMetadata`, que está obsoleto, foi trocado por `ee.Filter.lt`.
-- Reamostragem bilinear para as covariáveis contínuas mais grossas que 30 m: TerraClimate, HiHydroSoil, Geomorpho90m, derivadas do MERIT e HAND. Mantêm vizinho mais próximo `lulc`, `blacksoil`, `drainage_area` e `twi` (linhas de drenagem).
-- `precip_seasonality` em % (coeficiente de variação × 100, como o BIO15 do WorldClim).
-- Comentários corrigidos: LULC é a Coleção 11 do MapBiomas, não a 10. Na granulometria, a média simples equivale à média ponderada porque as camadas têm a mesma espessura.
-- Política de pirâmide `mode` também para `bare_obs_count` (e `blacksoil`, quando incluído).
-
-## Pontos em aberto (não alterados)
-
-- **Defasagem temporal**: o LULC é de 1997, e os índices espectrais cobrem 2020–2025. Convém que o ano do LULC case com o período de coleta das amostras de COS.
-- **TWI × `cti`**: o `cti` do Geomorpho90m também é um TWI derivado do MERIT. As duas variáveis serão muito correlacionadas.
-- **Proxies minerais**: nos pixels com `bare_obs_count = 0`, as razões descrevem a vegetação, não o solo. O limiar NDVI < 0,35 é permissivo. Uma alternativa mais restritiva é NDVI < 0,25 combinado com NBR2 < 0,075.
-- **Unidades do SoilGrids gap-fill (MapBiomas)**: confirmar se os fatores de conversão (por exemplo, pH × 10, bdod em cg/cm³) já foram aplicados.
-- Somente Landsat 8. O Landsat 9 (a partir de 2021-10) aumentaria o número de observações de solo exposto.
+- **Cobertura temporal:** o acervo TM do USGS sobre o Brasil é esparso em 1985–1988. Usar `n_obs_landsat` para descartar ou sinalizar amostras com poucas observações.
+- **Cobertura dos índices minerais:** em floresta permanente eles ficam sem valor. Verificar a fração de amostras cobertas antes de usá-los como preditores.
+- **Confusão ano × região × levantamento:** se cada ano de coleta vem de um único levantamento numa só região (ver script 00), o efeito da vegetação do ano se mistura ao do levantamento.
+- **Vazamento:** MapBiomas Solo (granulometria, pedregosidade) e SoilGrids foram treinados em perfis que podem incluir os mesmos pontos do SoilData. Nesses pontos, as covariáveis de solo tendem a ser mais precisas que no restante do mapa, o que deixa a validação otimista.
