@@ -9,13 +9,13 @@
  * @description
  *   Covariáveis ambientais contínuas para a predição do estoque de COS (0–30 cm) em Santa Catarina,
  *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
- *   Grade: MERIT DEM (3", ~90 m). Recorte: retângulo envolvente do estado.
- *   Camadas de 30 m (Landsat, SoilGrids gap-fill, MapBiomas Solo) são agregadas à grade do MERIT
- *   pela média dos pixels de 30 m contidos em cada célula, e não por vizinho mais próximo.
+ *   Exportação a 90 m (EPSG:31982, SIRGAS 2000 / UTM 22S). Recorte: retângulo envolvente do estado.
+ *   Sem reprojeção explícita: o Earth Engine reamostra cada camada na própria exportação
+ *   (vizinho mais próximo).
  *
  *   SAÍDAS
  *     predictions/container_estatico_v024 ......... covariáveis estáticas (uma imagem)
- *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação por ano de coleta
+ *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação e LULC por ano de coleta
  *   Treinamento (script 02): estático + imagem do ano de coleta de cada amostra.
  *   Mapa: estático + imagem de MAP_YEAR.
  *
@@ -30,6 +30,8 @@
  *   Organismos (o) ..... ndvi, evi, ndmi, gcvi, gli, nbr, brightness, cosri  [COLEÇÃO DINÂMICA:
  *                        uma imagem por ano de coleta, Landsat ano ± 1, TM/ETM+ harmonizado ao OLI]
  *                        -> cobertura vegetal próxima ao período de amostragem.
+ *   Uso e cobertura .... lulc  [COLEÇÃO DINÂMICA: MapBiomas Coleção 11, classification_<ano>]
+ *                        -> CATEGÓRICA: tratar como fator no modelo (ou agrupar classes).
  *   Material de origem (p) iron_oxide, ferrous_iron, clay_minerals, bare_obs_count
  *                        (Landsat 8/9, 2013–2024, só observações de solo exposto)
  *                        -> proxies espectrais da mineralogia; tratados como estáticos.
@@ -63,7 +65,10 @@ var MINERAL_END = 2024;
 var MIN_BARE_OBS = 3;         // mínimo de observações de solo exposto por pixel
 
 var SAMPLES_ASSET = 'projects/mapbiomas-brazil/assets/SOIL/POINTS/collection4/carbon/c04_2026_11_29_soildata_soc_modeling';
-var F_YEAR = 'year';
+var F_YEAR = 'ano';           // mesmo nome usado no script 00
+
+// MapBiomas Coleção 11 (1985–2024): uma banda classification_<ano> por ano.
+var LULC_ASSET = 'projects/mapbiomas-public/assets/brazil/lulc/collection11/mapbiomas_brazil_collection11_coverage_v3';
 
 var basePath = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/base/';
 var polygon = ee.FeatureCollection(basePath + 'IBGE-2024-santa-catarina').geometry();
@@ -79,26 +84,13 @@ var TERRAIN_MS_ASSET = basePath + 'terreno_multiescala_v1';
 var LANDFORM_ASSET = basePath + 'SC_LandForms';
 var UBR_ASSET = 'projects/mapbiomas-brazil/assets/ANCILLARY/EMBRAPA/UBR_un-basica-relevo-brasil';
 
-// Grade de saída: a do MERIT DEM (3" = 1/1200°, origem em -180, 90).
-var MERIT_CRS = 'EPSG:4326';
-var MERIT_TRANSFORM = [1 / 1200, 0, -180, 0, -1 / 1200, 90];
-
-// Projeção dos compostos Landsat (medianas não têm projeção própria): UTM 22 (WRS-2 usa
-// zona norte também no hemisfério sul), 30 m. Necessária para a agregação por média.
-var LANDSAT_PROJ = ee.Projection('EPSG:32622').atScale(30);
+// Grade de saída: 90 m em SIRGAS 2000 / UTM 22S (pixels quadrados em metros, mesma projeção das OGC).
+var EXPORT_CRS = 'EPSG:31982';
+var EXPORT_SCALE = 90;
 
 Map.centerObject(polygon, 7);
 
 var dem = ee.Image('MERIT/DEM/v1_0_3').select('dem').rename('elevation');
-
-// Agrega uma imagem de 30 m à grade do MERIT pela média dos pixels de 30 m de cada célula
-// (~9 pixels). Sem isto, a exportação na grade de 90 m tomaria um único pixel de 30 m
-// (vizinho mais próximo), o que descarta ~8/9 da informação e adiciona ruído.
-function toMeritGrid(image) {
-  return image
-    .reduceResolution({reducer: ee.Reducer.mean(), maxPixels: 64})
-    .reproject({crs: MERIT_CRS, crsTransform: MERIT_TRANSFORM});
-}
 
 // ============================================================================
 // 01b. CONFERÊNCIA DOS ANOS DE COLETA
@@ -133,14 +125,12 @@ function gran(name) {   // camadas 0–10, 10–20, 20–30 cm: mesma espessura,
 }
 var stonPath = soilPath + 'mapbiomas_brazil_collection4_soil_psd_stoniness_v1/';
 
-// Camadas de 30 m: agregadas à grade do MERIT pela média (uma a uma, pois cada fonte
-// tem a sua projeção).
 var soil30 = ee.Image.cat([
   sg030('bdod'), sg030('cec'), sg030('cfvo'), sg030('phh2o'),
   gran('clay_fraction'), gran('sand_fraction'), gran('silt_fraction'),
   ee.Image(stonPath + 'soil_depth_stoniness_50_v1').select(0).rename('stoniness_50'),
   ee.Image(stonPath + 'soil_depth_stoniness_90_v1').select(0).rename('stoniness_90')
-].map(toMeritGrid));
+]);
 
 // HiHydroSoil v2 (250 m) é armazenado como inteiro × 10000: fator 0,0001 -> m³/m³.
 // CONFERIR no catálogo awesome-gee-community-catalog. Não muda o ajuste de modelos de
@@ -219,14 +209,15 @@ function landsatYears(y0, y1) {
 // ============================================================================
 
 // Uma imagem por ano de coleta, composta pela mediana de YEAR ± WINDOW. O script 02 extrai, em cada
-// amostra, os índices do seu ano; o mapa usa a imagem de MAP_YEAR. Os índices são calculados a
-// 30 m e depois agregados à grade do MERIT.
+// amostra, os índices do seu ano; o mapa usa a imagem de MAP_YEAR. A mesma imagem leva o
+// LULC do MapBiomas do ano de coleta (banda categórica 'lulc').
 function vegetationYear(year) {
   var col = landsatYears(year - WINDOW, year + WINDOW);
   var s = col.median();
   var b = s.select('blue'), g = s.select('green'), r = s.select('red');
   var n = s.select('nir'), s1 = s.select('swir1'), s2 = s.select('swir2');
-  var indices30 = ee.Image.cat([
+  var lulc = ee.Image(LULC_ASSET).select('classification_' + year).rename('lulc');
+  return ee.Image.cat([
     n.subtract(r).divide(n.add(r)).rename('ndvi'),
     s.expression('2.5 * ((n - r) / (n + 6 * r - 7.5 * b + 1))', {n: n, r: r, b: b}).rename('evi'),
     n.subtract(s1).divide(n.add(s1)).rename('ndmi'),
@@ -235,9 +226,9 @@ function vegetationYear(year) {
     n.subtract(s2).divide(n.add(s2)).rename('nbr'),
     r.pow(2).add(n.pow(2)).sqrt().rename('brightness'),
     s.expression('((b + g) / (r + n)) * ((n - r) / (n + r))', {b: b, g: g, r: r, n: n}).rename('cosri'),
-    col.select('red').count().rename('n_obs_landsat')       // controle de qualidade (não é preditora)
-  ]).setDefaultProjection(LANDSAT_PROJ);
-  return toMeritGrid(indices30).toFloat().set({
+    col.select('red').count().rename('n_obs_landsat'),      // controle de qualidade (não é preditora)
+    lulc
+  ]).toFloat().set({
     year: year,
     'system:time_start': ee.Date.fromYMD(year, 7, 1).millis()
   });
@@ -264,12 +255,12 @@ var bare = landsat('LANDSAT/LC08/C02/T1_L2', OLI_BANDS, false, mStart, mEnd)
 var bareCount = bare.select('red').count().unmask(0).rename('bare_obs_count');
 var bm = bare.median().updateMask(bareCount.gte(MIN_BARE_OBS));
 
-var minerals = toMeritGrid(ee.Image.cat([
+var minerals = ee.Image.cat([
   bm.select('red').divide(bm.select('blue').max(0.001)).rename('iron_oxide'),       // óxidos de Fe3+
   bm.select('swir1').divide(bm.select('nir').max(0.001)).rename('ferrous_iron'),    // Fe2+
   bm.select('swir1').divide(bm.select('swir2').max(0.001)).rename('clay_minerals'), // argilominerais (OH)
   bareCount
-]).setDefaultProjection(LANDSAT_PROJ));
+]);
 
 // ============================================================================
 // 07. RELEVO – LOCAL (3 x 3), VERTENTE E REGIONAL
@@ -364,8 +355,8 @@ if (EXPORT_STATIC) {
     image: staticMosaic,
     description: 'container_estatico_v' + version,
     assetId: predPath + 'container_estatico_v' + version,
-    crs: MERIT_CRS,
-    crsTransform: MERIT_TRANSFORM,
+    crs: EXPORT_CRS,
+    scale: EXPORT_SCALE,
     region: region,
     maxPixels: 1e13,
     pyramidingPolicy: {'.default': 'mean', 'lf_comp': 'mode', 'ubr_cod': 'mode'}
@@ -378,10 +369,11 @@ if (EXPORT_DYNAMIC) {
       image: vegetationYear(y),
       description: 'dinamico_v' + version + '_' + y,
       assetId: dynPath + 'veg_' + y,
-      crs: MERIT_CRS,
-      crsTransform: MERIT_TRANSFORM,
+      crs: EXPORT_CRS,
+      scale: EXPORT_SCALE,
       region: region,
-      maxPixels: 1e13
+      maxPixels: 1e13,
+      pyramidingPolicy: {'.default': 'mean', 'lulc': 'mode'}
     });
   });
 }
