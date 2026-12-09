@@ -19,5 +19,5 @@ doutorado, Universidade de Brasília (UnB).
 1. `gee/00` – diagnóstico das amostras (profundidade, duplicatas, anos, levantamentos).
 2. `gee/01` – covariáveis: mosaico estático + coleção dinâmica por ano de coleta (90 m).
 3. `gee/02` – matriz de treinamento → `trainings_v024_csv.csv` (Drive).
-4. `gee/03` – grade de predição → `grade_predicao_v024.csv` (Drive).
+4. `gee/03` – grade de predição → `grade_predicao_v024_parte*.csv` (Drive, uma tarefa por faixa de latitude).
 5. `notebooks/artigo1_modelagem.ipynb` (Colab) – lê os dois CSVs da pasta `UNB_DOUTORADO` do Drive.
