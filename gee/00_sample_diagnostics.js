@@ -20,7 +20,6 @@
  *   Estatísticas por registro dão peso maior a locais com vários registros; por isso o
  *   resumo do estoque é mostrado nas duas unidades.
  *
- *   Rode por partes: descomente os blocos de print um a um se o console ficar lento.
  */
 
 // ============================================================================
@@ -33,12 +32,11 @@ var UBR_ASSET = 'projects/mapbiomas-brazil/assets/ANCILLARY/EMBRAPA/UBR_un-basic
 var LANDFORM_ASSET = basePath + 'SC_LandForms';
 
 // Nomes dos campos no asset. CONFERIR no print do bloco 02 e ajustar se necessário.
-var F_STOCK = 'estoque';      // estoque de COS 0–30 cm (g m⁻²)
-var F_YEAR = 'year';          // ano de coleta
-var F_DATASET = 'dataset_id'; // levantamento de origem
+var F_STOCK = 'carbono_gm2'; // estoque de COS 0–30 cm (g m⁻²)
+var F_YEAR = 'ano';          // ano de coleta
+var F_DATASET = 'id';        // levantamento de origem
 
-// Campos de profundidade (cm). Deixe null se o asset não tiver: nesse caso cada registro já
-// representa 0–30 cm e registros no mesmo local são duplicatas ou reamostragens, não camadas.
+// Campos de profundidade (cm). Deixe null se o asset não tiver
 var F_DEPTH_TOP = null;       // ex.: 'profundidade_inicial'
 var F_DEPTH_BOTTOM = null;    // ex.: 'profundidade_final'
 
