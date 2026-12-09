@@ -10,8 +10,10 @@
  *   Covariáveis ambientais contínuas para a predição do estoque de COS (0–30 cm) em Santa Catarina,
  *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
  *   Exportação a 90 m (EPSG:31982, SIRGAS 2000 / UTM 22S). Recorte: retângulo envolvente do estado.
- *   Sem reprojeção explícita: o Earth Engine reamostra cada camada na própria exportação
- *   (vizinho mais próximo).
+ *   Sem reprojeção explícita. As camadas de 30 m (Landsat, SoilGrids gap-fill, MapBiomas Solo e
+ *   LULC) passam antes por uma análise de vizinhança 3 x 3 na resolução nativa (média; moda no
+ *   LULC), de modo que o pixel tomado na exportação a 90 m representa ~90 x 90 m, e não um
+ *   único pixel de 30 m. Camadas de 90 m ou mais grossas são exportadas como estão.
  *
  *   SAÍDAS
  *     predictions/container_estatico_v024 ......... covariáveis estáticas (uma imagem)
@@ -32,8 +34,8 @@
  *                        -> cobertura vegetal próxima ao período de amostragem.
  *   Uso e cobertura .... lulc  [COLEÇÃO DINÂMICA: MapBiomas Coleção 11, classification_<ano>]
  *                        -> CATEGÓRICA: tratar como fator no modelo (ou agrupar classes).
- *   Material de origem (p) iron_oxide, ferrous_iron, clay_minerals, bare_obs_count
- *                        (Landsat 8/9, 2013–2024, só observações de solo exposto)
+ *   Material de origem (p) iron_oxide, ferrous_iron, clay_minerals, ndvi_min
+ *                        (Landsat 8/9, 2013–2024, observação de menor NDVI em cada pixel)
  *                        -> proxies espectrais da mineralogia; tratados como estáticos.
  *   Relevo local ....... slope, aspect_sin, aspect_cos, eastness, northness, convergence,
  *                        roughness, vrm, tpi, pcurv, tcurv                    (janela 3 x 3)
@@ -44,7 +46,7 @@
  *   Posição (n) ........ OGC_0, OGC_30, OGC_60, OGC_90, OGC_120, OGC_150
  *   Contexto ........... lf_comp, ubr_cod  (NÃO são preditoras: usadas na validação por unidade
  *                        de relevo e na análise dos resíduos)
- *   Controle ........... n_obs_landsat (dinâmica), bare_obs_count (NÃO são preditoras)
+ *   Controle ........... n_obs_landsat (dinâmica; NÃO é preditora)
  */
 
 // ============================================================================
@@ -62,7 +64,6 @@ var EXPORT_STATIC = true;     // mosaico estático (uma tarefa)
 var EXPORT_DYNAMIC = true;    // índices de vegetação por ano (uma tarefa por ano)
 var MINERAL_START = 2013;     // índices minerais: Landsat 8/9 (estáticos)
 var MINERAL_END = 2024;
-var MIN_BARE_OBS = 3;         // mínimo de observações de solo exposto por pixel
 
 var SAMPLES_ASSET = 'projects/mapbiomas-brazil/assets/SOIL/POINTS/collection4/carbon/c04_2026_11_29_soildata_soc_modeling';
 var F_YEAR = 'ano';           // mesmo nome usado no script 00
@@ -87,6 +88,20 @@ var UBR_ASSET = 'projects/mapbiomas-brazil/assets/ANCILLARY/EMBRAPA/UBR_un-basic
 // Grade de saída: 90 m em SIRGAS 2000 / UTM 22S (pixels quadrados em metros, mesma projeção das OGC).
 var EXPORT_CRS = 'EPSG:31982';
 var EXPORT_SCALE = 90;
+
+// Projeção dos compostos Landsat (median/qualityMosaic não têm projeção própria e, sem ela,
+// seriam calculados direto na grade de 90 m da exportação): UTM 22 (o WRS-2 usa a zona norte
+// também no hemisfério sul), 30 m.
+var LANDSAT_PROJ = ee.Projection('EPSG:32622').atScale(30);
+
+// Análise de vizinhança 3 x 3 (raio de 1 pixel = 90 x 90 m a 30 m), feita na projeção nativa
+// da imagem. Contínuas: média; categóricas: moda. Mantém os nomes das bandas.
+function neighborhood90(image) {
+  return image.focalMean({radius: 1, kernelType: 'square', units: 'pixels'});
+}
+function neighborhood90Mode(image) {
+  return image.focalMode({radius: 1, kernelType: 'square', units: 'pixels'});
+}
 
 Map.centerObject(polygon, 7);
 
@@ -125,12 +140,13 @@ function gran(name) {   // camadas 0–10, 10–20, 20–30 cm: mesma espessura,
 }
 var stonPath = soilPath + 'mapbiomas_brazil_collection4_soil_psd_stoniness_v1/';
 
+// Camadas de 30 m: vizinhança 3 x 3 aplicada a cada uma (cada fonte tem a sua projeção).
 var soil30 = ee.Image.cat([
   sg030('bdod'), sg030('cec'), sg030('cfvo'), sg030('phh2o'),
   gran('clay_fraction'), gran('sand_fraction'), gran('silt_fraction'),
   ee.Image(stonPath + 'soil_depth_stoniness_50_v1').select(0).rename('stoniness_50'),
   ee.Image(stonPath + 'soil_depth_stoniness_90_v1').select(0).rename('stoniness_90')
-]);
+].map(function (im) { return neighborhood90(im); }));
 
 // HiHydroSoil v2 (250 m) é armazenado como inteiro × 10000: fator 0,0001 -> m³/m³.
 // CONFERIR no catálogo awesome-gee-community-catalog. Não muda o ajuste de modelos de
@@ -210,14 +226,16 @@ function landsatYears(y0, y1) {
 
 // Uma imagem por ano de coleta, composta pela mediana de YEAR ± WINDOW. O script 02 extrai, em cada
 // amostra, os índices do seu ano; o mapa usa a imagem de MAP_YEAR. A mesma imagem leva o
-// LULC do MapBiomas do ano de coleta (banda categórica 'lulc').
+// LULC do MapBiomas do ano de coleta (banda categórica 'lulc'). Índices calculados a 30 m e
+// suavizados pela vizinhança 3 x 3; LULC pela moda 3 x 3 (classe dominante em ~90 m).
 function vegetationYear(year) {
   var col = landsatYears(year - WINDOW, year + WINDOW);
-  var s = col.median();
+  var s = col.median().setDefaultProjection(LANDSAT_PROJ);
   var b = s.select('blue'), g = s.select('green'), r = s.select('red');
   var n = s.select('nir'), s1 = s.select('swir1'), s2 = s.select('swir2');
-  var lulc = ee.Image(LULC_ASSET).select('classification_' + year).rename('lulc');
-  return ee.Image.cat([
+  var lulc = neighborhood90Mode(
+    ee.Image(LULC_ASSET).select('classification_' + year).rename('lulc'));
+  var indices = neighborhood90(ee.Image.cat([
     n.subtract(r).divide(n.add(r)).rename('ndvi'),
     s.expression('2.5 * ((n - r) / (n + 6 * r - 7.5 * b + 1))', {n: n, r: r, b: b}).rename('evi'),
     n.subtract(s1).divide(n.add(s1)).rename('ndmi'),
@@ -226,9 +244,9 @@ function vegetationYear(year) {
     n.subtract(s2).divide(n.add(s2)).rename('nbr'),
     r.pow(2).add(n.pow(2)).sqrt().rename('brightness'),
     s.expression('((b + g) / (r + n)) * ((n - r) / (n + r))', {b: b, g: g, r: r, n: n}).rename('cosri'),
-    col.select('red').count().rename('n_obs_landsat'),      // controle de qualidade (não é preditora)
-    lulc
-  ]).toFloat().set({
+    col.select('red').count().rename('n_obs_landsat')       // controle de qualidade (não é preditora)
+  ]).setDefaultProjection(LANDSAT_PROJ));
+  return indices.addBands(lulc).toFloat().set({
     year: year,
     'system:time_start': ee.Date.fromYMD(year, 7, 1).millis()
   });
@@ -238,29 +256,29 @@ function vegetationYear(year) {
 // 06. MATERIAL DE ORIGEM – ÍNDICES MINERAIS DE SOLO EXPOSTO (Landsat 8/9)
 // ============================================================================
 
-// A mineralogia é estável no tempo: usa-se o período OLI (2013–2024) para acumular observações
-// de solo exposto. Critério restritivo (NDVI < 0,25 e NBR2 < 0,075); pixels com menos de
-// MIN_BARE_OBS observações ficam sem valor (não são preenchidos com vegetação).
-// Em áreas de floresta permanente estas bandas ficarão sem valor: conferir no script 02 a
-// fração de amostras cobertas antes de usá-las como preditoras.
+// A mineralogia é estável no tempo: usa-se o período OLI (2013–2024). Em cada pixel, toma-se a
+// observação com MENOR NDVI (a mais próxima de solo exposto naquele local), sem limiar nem máscara,
+// para que os índices existam em todo o estado. Observações com NDVI < 0 (água) são descartadas.
+// 'ndvi_min' registra o NDVI da observação usada: indica quão exposto estava o solo na composição.
+// Onde ndvi_min é alto (floresta permanente), as razões descrevem o dossel e não o solo; áreas
+// urbanas e afloramentos também têm NDVI baixo sem serem solo. Avaliar com ndvi_min e lulc.
 var mStart = MINERAL_START + '-01-01';
 var mEnd = (MINERAL_END + 1) + '-01-01';
-var bare = landsat('LANDSAT/LC08/C02/T1_L2', OLI_BANDS, false, mStart, mEnd)
+var oli = landsat('LANDSAT/LC08/C02/T1_L2', OLI_BANDS, false, mStart, mEnd)
   .merge(landsat('LANDSAT/LC09/C02/T1_L2', OLI_BANDS, false, mStart, mEnd))
   .map(function (im) {
-    var ndvi = im.normalizedDifference(['nir', 'red']);
-    var nbr2 = im.normalizedDifference(['swir1', 'swir2']);
-    return im.updateMask(ndvi.lt(0.25).and(nbr2.lt(0.075)));
+    var ndvi = im.normalizedDifference(['nir', 'red']).rename('ndvi_min');
+    return im.addBands(ndvi).addBands(ndvi.multiply(-1).rename('neg_ndvi')).updateMask(ndvi.gte(0));
   });
-var bareCount = bare.select('red').count().unmask(0).rename('bare_obs_count');
-var bm = bare.median().updateMask(bareCount.gte(MIN_BARE_OBS));
+var bm = oli.qualityMosaic('neg_ndvi');   // máximo de -NDVI = menor NDVI
 
-var minerals = ee.Image.cat([
+// Razões a 30 m, depois vizinhança 3 x 3.
+var minerals = neighborhood90(ee.Image.cat([
   bm.select('red').divide(bm.select('blue').max(0.001)).rename('iron_oxide'),       // óxidos de Fe3+
   bm.select('swir1').divide(bm.select('nir').max(0.001)).rename('ferrous_iron'),    // Fe2+
   bm.select('swir1').divide(bm.select('swir2').max(0.001)).rename('clay_minerals'), // argilominerais (OH)
-  bareCount
-]);
+  bm.select('ndvi_min')
+]).setDefaultProjection(LANDSAT_PROJ));
 
 // ============================================================================
 // 07. RELEVO – LOCAL (3 x 3), VERTENTE E REGIONAL
