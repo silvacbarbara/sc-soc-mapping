@@ -372,7 +372,7 @@ if (EXPORT_STATIC) {
   Export.image.toAsset({
     image: staticMosaic,
     description: 'container_estatico_v' + version,
-    assetId: predPath + 'container_estatico_v' + version,
+    assetId: predPath + 'container_v' + version,
     crs: EXPORT_CRS,
     scale: EXPORT_SCALE,
     region: region,
