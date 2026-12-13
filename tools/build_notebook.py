@@ -37,6 +37,7 @@ modelos. Duas estruturas de modelo são comparadas, o aditivo penalizado (sem in
 | 5 | Árvore descritiva e matriz de conhecimento | 5 min |
 | 6 | Síntese das hipóteses | segundos |
 | 7 | Sensibilidade com perfis medidos até 30 cm | 40 a 70 min |
+| 8 | Mapas de estoque, área de aplicabilidade e contextos | 5 a 10 min |
 
 Tudo é gravado no Drive em `UNB_DOUTORADO/outputs_etapa1_v025/`. Cada bloco lê o que o anterior salvou.
 """)
@@ -48,7 +49,7 @@ drive.mount("/content/drive")
 BRANCH = "etapa1-v025"   # depois do merge, trocar para "main"
 !rm -rf /content/sc-soc-mapping
 !git clone -q -b {BRANCH} https://github.com/silvacbarbara/sc-soc-mapping.git /content/sc-soc-mapping
-!pip -q install pyproj
+!pip -q install pyproj rasterio
 
 import sys, warnings
 sys.path.insert(0, "/content/sc-soc-mapping")
@@ -171,6 +172,20 @@ cfg_obs = Config(data_dir=cfg.data_dir, training_csv=cfg.training_csv, grid_glob
                  target_rule="observado", run_name="etapa1_v025_observados", quick=cfg.quick)
 P.tudo(cfg_obs)
 display(P.tab(cfg_obs, "t14_sintese_hipoteses.csv"))
+""")
+
+md(r"""
+## 8. Mapas
+
+O modelo do mapa é o de maior R² sob kNNDM (tabela `t03`), ajustado com todos os perfis e aplicado à grade do
+script 03 (pontos a cada 1 km, vegetação e uso da terra de MAP_YEAR). Saem três mapas: estoque de COS de 0 a 30 cm,
+área de aplicabilidade (Meyer e Pebesma, 2021) e contextos regionais. Os GeoTIFFs (EPSG:31982, 1 km) e o CSV da grade
+ficam em `mapas/`. Para mapear outro modelo, use por exemplo `P.mapas(cfg, "RF", "Base + Regional")`.
+""")
+code(r"""
+display(P.mapas(cfg))
+display(tab("t15b_mapa_por_contexto.csv"))
+fig("fig07_mapas.png")
 """)
 
 nb = {"cells": CELLS, "metadata": {"colab": {"provenance": []}, "kernelspec": {"name": "python3", "display_name": "Python 3"},

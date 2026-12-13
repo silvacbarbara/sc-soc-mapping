@@ -181,3 +181,57 @@ def cart(model, cols, cfg):
               fontsize=6, ax=ax, rounded=True)
     ax.set_title("Regras descritivas de uma árvore rasa")
     save(fig, cfg, "fig06_arvore_descritiva")
+
+
+def _raster(out, values, spacing=1000.0):
+    col = np.round((out["x_m"] - out["x_m"].min()) / spacing).astype(int).to_numpy()
+    row = np.round((out["y_m"].max() - out["y_m"]) / spacing).astype(int).to_numpy()
+    a = np.full((row.max() + 1, col.max() + 1), np.nan)
+    a[row, col] = values
+    ext = [out["x_m"].min() - spacing / 2, out["x_m"].max() + spacing / 2,
+           out["y_m"].min() - spacing / 2, out["y_m"].max() + spacing / 2]
+    return a, ext
+
+
+def maps(out, resumo, ds, cfg):
+    # Methods: fig07_mapas.png
+    # 1. Modelo de maior R² sob kNNDM (t03) ajustado com todos os perfis e aplicado à grade do script 03 (pontos a 1 km).
+    # 2. (a) Estoque de COS de 0 a 30 cm predito; vegetação e uso da terra do ano do mapa (MAP_YEAR do script 01).
+    # 3. (b) Área de aplicabilidade (Meyer e Pebesma, 2021): DI com pesos da importância por permutação, limiar das dobras kNNDM.
+    # 4. (c) Contexto regional: tercis da escala da rugosidade (Geomorpho90m) na grade; perfis em preto.
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    style()
+    r = resumo.iloc[0]
+    fig, axes = plt.subplots(1, 3, figsize=(W, 3.1))
+    v = out["estoque_030_gm2"].to_numpy(float)
+    a, ext = _raster(out, v)
+    im = axes[0].imshow(a, extent=ext, cmap="YlOrBr", vmin=np.nanpercentile(v, 2), vmax=np.nanpercentile(v, 98),
+                        interpolation="nearest")
+    cax = axes[0].inset_axes([0.05, -0.08, 0.9, 0.04])
+    cb = fig.colorbar(im, cax=cax, orientation="horizontal")
+    cb.set_label("g m⁻² (0 a 30 cm)", fontsize=7)
+    axes[0].set_title(f"Estoque predito, {C.MODEL_LABEL[r['modelo']]}")
+    a, _ = _raster(out, out["dentro_AOA"].to_numpy(float))
+    axes[1].imshow(a, extent=ext, cmap=ListedColormap(["#CC3311", "#DDDDDD"]), vmin=0, vmax=1, interpolation="nearest")
+    axes[1].set_title(f"Área de aplicabilidade")
+    axes[1].legend(handles=[Patch(color="#DDDDDD", label="dentro"),
+                            Patch(color="#CC3311", label=f"fora ({100 * (1 - r['fracao_dentro_AOA']):.0f} %)")],
+                   loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=2, fontsize=7)
+    codes = {c: i for i, c in enumerate(C.CONTEXT_LABELS)}
+    cols = ["#4477AA", "#CCBB44", "#228833"]
+    a, _ = _raster(out, out["contexto"].map(codes).astype(float).to_numpy())
+    axes[2].imshow(a, extent=ext, cmap=ListedColormap(cols), vmin=-0.5, vmax=2.5, interpolation="nearest")
+    axes[2].scatter(ds.df["x_m"], ds.df["y_m"], s=0.8, c="black", linewidths=0)
+    axes[2].set_title("Contexto regional")
+    axes[2].legend(handles=[Patch(color=c, label=l.replace("Escala ", "")) for c, l in zip(cols, C.CONTEXT_LABELS)]
+                   + [plt.Line2D([], [], marker="o", ls="", color="black", ms=2, label="perfis")],
+                   loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=2, fontsize=7)
+    for ax, s in zip(axes, "abc"):
+        ax.set_aspect("equal")
+        ax.set_xticks([]); ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+        letter(ax, s)
+    fig.tight_layout(w_pad=1.0)
+    save(fig, cfg, "fig07_mapas")

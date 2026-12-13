@@ -6,6 +6,7 @@
     h13_interacao(cfg)   estatística H com nula aditiva, diferença RF menos GAM, resíduo por forma e contexto
     descricao(cfg)       árvore descritiva e matriz de conhecimento
     sintese(cfg)         quadro das hipóteses
+    mapas(cfg)           estoque predito, área de aplicabilidade e contextos regionais na grade do script 03
 """
 from __future__ import annotations
 
@@ -130,3 +131,17 @@ def tudo(cfg):
     h13_interacao(cfg)
     descricao(cfg)
     return sintese(cfg)
+
+
+def mapas(cfg, model_name=None, set_name=None, geotiff=True):
+    from .mapas import build_maps, write_geotiffs
+    ds, designs = _load(cfg, "dataset.pkl")
+    out, resumo, por_ctx = build_maps(ds, designs, cfg, model_name, set_name)
+    (cfg.out / "mapas").mkdir(exist_ok=True)
+    out.to_csv(cfg.out / "mapas" / "grade_predicao_mapa.csv", index=False)
+    _save(resumo.round(3), cfg, "t15_mapa_resumo.csv")
+    _save(por_ctx.round(3), cfg, "t15b_mapa_por_contexto.csv")
+    if geotiff:
+        write_geotiffs(out, cfg)
+    F.maps(out, resumo, ds, cfg)
+    return resumo
