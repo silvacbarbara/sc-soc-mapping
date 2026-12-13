@@ -11,8 +11,8 @@ doutorado, Universidade de Brasília (UnB).
 | `gee/01_environmental_covariates.js` | Exportação das covariáveis ambientais (SCORPAN) no Google Earth Engine |
 | `gee/02_training_matrix.js` | Matriz de treinamento: covariáveis estáticas + dinâmicas do ano de coleta de cada amostra |
 | `gee/03_prediction_grid.js` | Grade regular (1 km) com as covariáveis do mapa, em CSV para o notebook (kNNDM, mapas, AOA) |
-| `notebooks/etapa1_relevo_cos.ipynb` | **Etapa 1 (V025)**: alvo 0–30 cm harmonizado, seis algoritmos e testes T1–T7 sobre o que o relevo representa (Colab) |
-| `sc_soc/` | Pacote Python chamado pelo notebook: `alvo.py` (harmonização das profundidades), `dados.py`, `validacao.py` (kNNDM, 70/30, compartimento de fora), `modelos.py`, `etapa1.py` (T1–T7), `figuras.py`, `pipeline.py` |
+| `notebooks/etapa1_relevo_cos.ipynb` | **Capítulo 2 (V025)**: três níveis de relevo (atributos locais, formas, contexto regional), aditivo penalizado e Random Forest, hipóteses H1.1 a H1.3 (Colab) |
+| `sc_soc/` | Pacote chamado pelo notebook: `alvo.py` (harmonização das profundidades), `dados.py` (níveis do relevo e contexto), `validacao.py` (kNNDM e partições aleatórias), `modelos.py` (GAM, RF, árvore), `etapa1.py` (H1.1 a H1.3, matriz de conhecimento), `figuras.py`, `pipeline.py` |
 | `tools/build_notebook.py` | Gera o notebook da Etapa 1 |
 | `notebooks/artigo1_modelagem.ipynb` | Versão anterior (V024), mantida para referência: média de estoques de profundidades diferentes, hiperparâmetros ajustados nas dobras de avaliação |
 | `docs/01_environmental_covariates_changelog.md` | Alterações metodológicas entre versões do script 01 |

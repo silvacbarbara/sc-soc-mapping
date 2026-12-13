@@ -1,25 +1,17 @@
-"""Análises da Etapa 1: o que o relevo representa nos modelos de COS.
+"""Análises do Capítulo 2 (Etapa 1). Uma função por hipótese.
 
-Cada função responde a uma das assinaturas diagnósticas que distinguem as duas leituras do relevo:
-
-    | Teste                                   | Processo local                     | Marcador regional               |
-    |-----------------------------------------|------------------------------------|---------------------------------|
-    | T1 ablação aditiva por escala           | local/vertente acrescentam ΔR²     | ganho só no regional            |
-    | T2 permutação de grupos (kNNDM × 70/30) | importância local persiste na      | regional domina; local só na    |
-    |                                         | transferência                      | interpolação                    |
-    | T3 substituição (sem clima e posição)   | relevo não substitui o clima       | relevo assume o gradiente       |
-    | T4 sinal no resíduo do modelo regional  | resíduo correlaciona com atributos | ρ ≈ 0                           |
-    |                                         | locais, também dentro do           |                                 |
-    |                                         | compartimento                      |                                 |
-    | T5 precisão posicional                  | sinal local aparece nas amostras   | sem diferença entre classes     |
-    |                                         | com coordenada fina                |                                 |
-    | T6 limite de detecção (sinal injetado)  | — calibra T1 e T4: menor efeito local que o desenho detecta —        |
-    | T7 não estacionariedade                 | sinal estável dentro do            | sinais instáveis ou nulos       |
-    |                                         | compartimento                      |                                 |
+H1.1 Escala ...... ablação aditiva por nível de representação do relevo, nas estruturas aditiva (GAM) e interativa
+                   (RF), sob transferência (kNNDM) e interpolação (partições aleatórias por pixel).
+H1.2 Formas ...... ordem dispersora < transição < acumuladora no estoque observado dentro de cada contexto regional,
+                   e se os modelos reproduzem essa ordem (predições fora da amostra e efeito parcial da forma).
+H1.3 Interação ... (a) estatística H de Friedman entre forma e contexto regional no RF, comparada com uma
+                   distribuição nula aditiva; (b) diferença entre o ganho do relevo no RF e no GAM; (c) resíduo do
+                   modelo sem formas por forma e contexto.
+Matriz ........... papel de cada variável de relevo na estrutura do Capítulo 3.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -27,411 +19,408 @@ from scipy.stats import spearmanr
 from sklearn.model_selection import GroupShuffleSplit
 
 from . import config as C
-from .modelos import (ClusterBootstrap, fit_predict, make_model, metrics, oof_predictions, paired_delta_oof,
-                      paired_delta_repeated, r2, repeated_predictions, summarize_oof, summarize_repeated)
+from .modelos import (ClusterBootstrap, delta_oof, delta_repeated, diff_in_diff_oof, make_model, oof_predictions,
+                      r2, repeated_predictions, summarize_oof, summarize_repeated)
 
-
-# --------------------------------------------------------------------------------------------------
-# Conjuntos de covariáveis
-# --------------------------------------------------------------------------------------------------
-def feature_sets(ds) -> Dict[str, List[str]]:
-    g = ds.groups
-    get = lambda *names: [c for n in names for c in g.get(n, [])]
-    base = get("Clima", "Solo", "Material de origem", "Vegetação", "Uso da terra")
-    loc, hill, reg, pos = get("Relevo local"), get("Relevo de vertente"), get("Relevo regional"), get("Posição")
-    clim = get("Clima")
-    full = base + loc + hill + reg + pos
-    return {
-        "Base (sem relevo)": base,
-        "Base + local": base + loc,
-        "Base + vertente": base + hill,
-        "Base + regional": base + reg,
-        "Base + regional + local": base + reg + loc,
-        "Base + regional + vertente": base + reg + hill,
-        "Base + relevo (3 escalas)": base + loc + hill + reg,
-        "Completo (+ posição)": full,
-        "Só relevo local": loc,
-        "Só relevo de vertente": hill,
-        "Só relevo regional": reg,
-        "Só relevo (3 escalas)": loc + hill + reg,
-        "Completo sem clima e posição": [c for c in full if c not in clim + pos],
-    }
-
-
-# Contrastes (conjunto, referência) reportados como ΔR² pareado.
+SETS = {
+    "Base": ["Base"],
+    "Base + Local": ["Base", "Local"],
+    "Base + Formas": ["Base", "Formas"],
+    "Base + Regional": ["Base", "Regional"],
+    "Base + Regional + Local": ["Base", "Regional", "Local"],
+    "Base + Regional + Formas": ["Base", "Regional", "Formas"],
+    "Base + Relevo (3 níveis)": ["Base", "Regional", "Local", "Formas"],
+}
 CONTRASTS = [
-    ("Base + local", "Base (sem relevo)"),
-    ("Base + vertente", "Base (sem relevo)"),
-    ("Base + regional", "Base (sem relevo)"),
-    ("Base + relevo (3 escalas)", "Base (sem relevo)"),
-    ("Base + regional + local", "Base + regional"),          # o local acrescenta algo além do regional?
-    ("Base + regional + vertente", "Base + regional"),
-    ("Base + relevo (3 escalas)", "Base + regional"),
-    ("Completo (+ posição)", "Base + relevo (3 escalas)"),
-    ("Completo sem clima e posição", "Completo (+ posição)"),  # substituição
+    ("Base + Local", "Base"), ("Base + Formas", "Base"), ("Base + Regional", "Base"),
+    ("Base + Relevo (3 níveis)", "Base"),
+    ("Base + Regional + Local", "Base + Regional"), ("Base + Regional + Formas", "Base + Regional"),
+    ("Base + Relevo (3 níveis)", "Base + Regional"),
 ]
+FULL = "Base + Relevo (3 níveis)"
+NO_FORM = "Base + Regional + Local"
 
 
-# --------------------------------------------------------------------------------------------------
-# Subconjuntos (precisão posicional): mesmas dobras kNNDM, partições aleatórias refeitas no subconjunto
-# --------------------------------------------------------------------------------------------------
-class View:
-    """Recorte do conjunto de dados com os desenhos de validação correspondentes."""
-
-    def __init__(self, ds, designs, cfg, mask: Optional[np.ndarray] = None, name: str = "Todas"):
-        mask = np.ones(len(ds.df), bool) if mask is None else np.asarray(mask, bool)
-        self.name, self.mask = name, mask
-        self.df = ds.df.loc[mask].reset_index(drop=True)
-        self.y = self.df["y"].to_numpy(float)
-        self.unit = pd.factorize(ds.unit[mask])[0]
-        folds = designs.knndm_folds[mask]
-        self.knndm_splits = [(np.where(folds != k)[0], np.where(folds == k)[0]) for k in np.unique(folds)]
-        if mask.all():
-            self.random_splits = designs.random_splits
-        else:
-            gss = GroupShuffleSplit(n_splits=cfg.n_random_reps, test_size=cfg.random_test_size, random_state=cfg.seed)
-            self.random_splits = list(gss.split(np.zeros(len(self.y)), groups=self.unit))
-        comp = designs.compartment_folds[mask]
-        self.comp_splits = [(np.where(comp != k)[0], np.where(comp == k)[0]) for k in np.unique(comp)]
-        self.boot = ClusterBootstrap(self.unit, cfg.n_boot, cfg.seed)
-
-    def X(self, cols):
-        return self.df[cols]
+def spearman(a, b, min_n=6):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    ok = np.isfinite(a) & np.isfinite(b)
+    return float(spearmanr(a[ok], b[ok]).statistic) if ok.sum() >= min_n else np.nan
 
 
-# --------------------------------------------------------------------------------------------------
-# Desempenho dos seis algoritmos (contexto)
-# --------------------------------------------------------------------------------------------------
-def algorithms(ds, designs, cfg, cols: List[str]):
-    v = View(ds, designs, cfg)
-    rows, preds = [], {}
-    for name in cfg.models:
-        oof_k = oof_predictions(name, cfg, v.X(cols), v.y, v.knndm_splits)
-        oof_c = oof_predictions(name, cfg, v.X(cols), v.y, v.comp_splits)
-        rep = repeated_predictions(name, cfg, v.X(cols), v.y, v.random_splits)
-        preds[name] = {"kNNDM": oof_k, "Compartimento de fora": oof_c, "70/30": rep}
-        for design, res in [("kNNDM", summarize_oof(v.y, oof_k, v.boot)),
-                            ("Compartimento de fora", summarize_oof(v.y, oof_c, v.boot)),
-                            ("70/30", summarize_repeated(v.y, rep, v.random_splits))]:
-            rows.append({"modelo": name, "validacao": design, **res})
-        print(f"{name}: R² kNNDM = {rows[-3]['R2']:.3f}; 70/30 = {rows[-1]['R2']:.3f}")
-    return pd.DataFrame(rows), preds
+# ----------------------------------------------------------------------------------------------
+# H1.1 Escala
+# ----------------------------------------------------------------------------------------------
+def ablation(ds, designs, cfg):
+    y = ds.y
+    knn = designs.knndm_splits()
+    rnd = designs.random_splits
+    boot = ClusterBootstrap(ds.unit, cfg.n_boot, cfg.seed)
+    oof, rep, perf = {}, {}, []
+    for m in C.MODELS:
+        for s, lv in SETS.items():
+            X = ds.df[ds.cols(*lv)]
+            oof[(m, s)] = oof_predictions(m, cfg, X, y, knn)
+            rep[(m, s)] = repeated_predictions(m, cfg, X, y, rnd)
+            a, b = summarize_oof(y, oof[(m, s)], boot), summarize_repeated(y, rep[(m, s)], rnd)
+            perf.append({"modelo": m, "conjunto": s, "n_cov": X.shape[1],
+                         **{f"{k}_kNNDM": a[k] for k in ("R2", "R2_inf", "R2_sup", "rho", "MAE")},
+                         **{f"{k}_aleatoria": b[k] for k in ("R2", "R2_inf", "R2_sup", "rho", "MAE")}})
+            print(f"H1.1 {m:3s} {s:26s} R² kNNDM {a['R2']:.3f} | aleatória {b['R2']:.3f}")
+    delta = []
+    for m in C.MODELS:
+        for s, ref in CONTRASTS:
+            dk = delta_oof(y, oof[(m, ref)], oof[(m, s)], boot)
+            dr = delta_repeated(y, rep[(m, ref)], rep[(m, s)], rnd)
+            delta.append({"modelo": m, "conjunto": s, "referencia": ref,
+                          "dR2_kNNDM": dk[0], "dR2_kNNDM_inf": dk[1], "dR2_kNNDM_sup": dk[2],
+                          "dR2_aleatoria": dr[0], "dR2_aleatoria_inf": dr[1], "dR2_aleatoria_sup": dr[2]})
+    # Diferença entre estruturas: ganho do relevo local e das formas além do contexto, RF menos GAM (H1.3b).
+    did = []
+    for s in ("Base + Regional + Local", "Base + Regional + Formas", FULL):
+        k = diff_in_diff_oof(y, oof[("GAM", "Base + Regional")], oof[("GAM", s)],
+                             oof[("RF", "Base + Regional")], oof[("RF", s)], boot)
+        d_r = np.array([(r2(y[te], c) - r2(y[te], d)) - (r2(y[te], a) - r2(y[te], b))
+                        for (_, te), a, b, c, d in zip(rnd, rep[("GAM", s)], rep[("GAM", "Base + Regional")],
+                                                       rep[("RF", s)], rep[("RF", "Base + Regional")])])
+        did.append({"conjunto": s, "referencia": "Base + Regional",
+                    "dif_RF_menos_GAM_kNNDM": k[0], "inf_kNNDM": k[1], "sup_kNNDM": k[2],
+                    "dif_RF_menos_GAM_aleatoria": d_r.mean(), "inf_aleatoria": np.percentile(d_r, 2.5),
+                    "sup_aleatoria": np.percentile(d_r, 97.5)})
+    return pd.DataFrame(perf), pd.DataFrame(delta), pd.DataFrame(did), oof
 
 
-def metrics_by_group(y, pred, labels, boot_n=500, seed=0) -> pd.DataFrame:
+# ----------------------------------------------------------------------------------------------
+# H1.2 Formas de relevo
+# ----------------------------------------------------------------------------------------------
+def _by_context(df):
+    yield "Todos os contextos", np.ones(len(df), bool)
+    for c in C.CONTEXT_LABELS:
+        yield c, (df["contexto"] == c).to_numpy()
+
+
+def forms_observed(ds, oof, cfg) -> pd.DataFrame:
+    """Ordem das formas no estoque observado, bruto e ajustado (resíduo do RF com base e contexto regional)."""
+    df = ds.df
+    rank = df["forma_rank"].to_numpy(float)
+    res = np.log1p(ds.y) - np.log1p(oof[("RF", "Base + Regional")])
     rows = []
-    for g, idx in pd.Series(np.arange(len(y))).groupby(np.asarray(labels)):
-        idx = idx.to_numpy()
-        if len(idx) < 10:
+    for ctx, m in _by_context(df):
+        ok = m & np.isfinite(rank)
+        if ok.sum() < 30:
             continue
-        m = metrics(y[idx], pred[idx])
-        rng = np.random.default_rng(seed)
-        b = [np.mean(y[s] - pred[s]) for s in (rng.choice(idx, len(idx)) for _ in range(boot_n))]
-        rows.append({"grupo": g, "n": len(idx), **m, "vies_inf": np.percentile(b, 2.5), "vies_sup": np.percentile(b, 97.5)})
+        boot = ClusterBootstrap(pd.factorize(ds.unit[ok])[0], cfg.n_boot, cfg.seed)
+        for nome, v in [("estoque observado", ds.y), ("resíduo após base e contexto regional", res)]:
+            lo, hi = boot.ci(spearman, rank[ok], v[ok])
+            rows.append({"contexto": ctx, "variavel": nome, "n": int(ok.sum()),
+                         "rho_ordem": spearman(rank[ok], v[ok]), "rho_inf": lo, "rho_sup": hi})
     return pd.DataFrame(rows)
 
 
-# --------------------------------------------------------------------------------------------------
-# T1 — ablação aditiva por escala (e T3, parte do desempenho)
-# --------------------------------------------------------------------------------------------------
-def ablation(ds, designs, cfg, mask=None, name="Todas", model=None, sets=None, contrasts=CONTRASTS):
-    model = model or cfg.ref_model
-    v = View(ds, designs, cfg, mask, name)
-    sets = sets or feature_sets(ds)
-    oof, rep, rows = {}, {}, []
-    for s, cols in sets.items():
-        oof[s] = oof_predictions(model, cfg, v.X(cols), v.y, v.knndm_splits)
-        rep[s] = repeated_predictions(model, cfg, v.X(cols), v.y, v.random_splits)
-        a, b = summarize_oof(v.y, oof[s], v.boot), summarize_repeated(v.y, rep[s], v.random_splits)
-        rows.append({"subconjunto": name, "conjunto": s, "n_cov": len(cols), "n": len(v.y),
-                     **{f"{k}_kNNDM": a[k] for k in ("R2", "R2_inf", "R2_sup", "rho", "MAE")},
-                     **{f"{k}_7030": b[k] for k in ("R2", "R2_inf", "R2_sup", "rho", "MAE")}})
-    perf = pd.DataFrame(rows)
-    drows = []
-    for s, ref in contrasts:
-        if s not in oof or ref not in oof:
-            continue
-        dk = paired_delta_oof(v.y, oof[ref], oof[s], v.boot)
-        dr = paired_delta_repeated(v.y, rep[ref], rep[s], v.random_splits)
-        drows.append({"subconjunto": name, "conjunto": s, "referencia": ref,
-                      "dR2_kNNDM": dk[0], "dR2_kNNDM_inf": dk[1], "dR2_kNNDM_sup": dk[2],
-                      "dR2_7030": dr[0], "dR2_7030_inf": dr[1], "dR2_7030_sup": dr[2]})
-    return perf, pd.DataFrame(drows), oof, v
+def forms_medians(ds) -> pd.DataFrame:
+    df = ds.df.dropna(subset=["forma"])
+    out = []
+    for nivel, col, order in [("grupo", "forma_grupo", C.GROUP_ORDER), ("classe", "forma", C.CLASS_ORDER)]:
+        g = (df.groupby(["contexto", col])["y"].agg(n="size", mediana="median", q25=lambda s: s.quantile(.25),
+                                                   q75=lambda s: s.quantile(.75)).reset_index()
+             .rename(columns={col: "forma"}))
+        g.insert(0, "nivel", nivel)
+        out.append(g)
+    return pd.concat(out)
 
 
-# --------------------------------------------------------------------------------------------------
-# T2 — importância por permutação de grupos: transferência (kNNDM) versus interpolação (70/30)
-# --------------------------------------------------------------------------------------------------
-def group_permutation(ds, designs, cfg, cols, model=None) -> pd.DataFrame:
-    model = model or cfg.ref_model
-    v = View(ds, designs, cfg)
-    X = v.X(cols)
-    groups = {g: [c for c in cols if C.group_of(c) == g] for g in C.GROUP_ORDER}
-    groups = {g: c for g, c in groups.items() if c}
+def forms_model(ds, oof, cfg) -> pd.DataFrame:
+    """Os modelos reproduzem a ordem nas predições fora da amostra (kNNDM) e qual o viés por forma."""
+    df = ds.df
+    rank = df["forma_rank"].to_numpy(float)
+    rows = []
+    for m in C.MODELS:
+        p = oof[(m, FULL)]
+        for ctx, msk in _by_context(df):
+            ok = msk & np.isfinite(rank)
+            if ok.sum() < 30:
+                continue
+            rows.append({"modelo": m, "contexto": ctx, "forma": "ordem (rho)", "n": int(ok.sum()),
+                         "valor": spearman(rank[ok], p[ok]), "inf": np.nan, "sup": np.nan, "medida": "rho_ordem_predita"})
+            for g in C.GROUP_ORDER:
+                s = ok & (df["forma_grupo"] == g).to_numpy()
+                if s.sum() < 10:
+                    continue
+                e = ds.y[s] - p[s]
+                rng = np.random.default_rng(cfg.seed)
+                b = [rng.choice(e, len(e)).mean() for _ in range(500)]
+                rows.append({"modelo": m, "contexto": ctx, "forma": g, "n": int(s.sum()), "valor": e.mean(),
+                             "inf": np.percentile(b, 2.5), "sup": np.percentile(b, 97.5), "medida": "vies_gm2"})
+    return pd.DataFrame(rows)
+
+
+def forms_partial_effect(ds, cfg) -> pd.DataFrame:
+    """Efeito parcial da forma em cada contexto: predição média ao atribuir a mesma classe a todos os perfis
+    do contexto (modelos ajustados com todos os perfis e o conjunto completo)."""
+    cols = ds.cols(*SETS[FULL])
+    fcols = ds.levels["Formas"]
+    rows = []
+    for m in C.MODELS:
+        model = make_model(m, cfg).fit(ds.df[cols], ds.y)
+        for ctx, msk in _by_context(ds.df):
+            X = ds.df.loc[msk, cols]
+            pd_cls = {}
+            for k in C.CLASS_ORDER:
+                Xk = X.copy()
+                Xk[fcols] = 0.0
+                Xk[f"forma__{k}"] = 1.0
+                pd_cls[k] = float(np.clip(model.predict(Xk), 0, None).mean())
+            freq = ds.df.loc[msk, "forma"].value_counts()
+            for k, v in pd_cls.items():
+                rows.append({"modelo": m, "contexto": ctx, "nivel": "classe", "forma": k, "efeito_parcial_gm2": v})
+            for g in C.GROUP_ORDER:
+                ks = [k for k in C.CLASS_ORDER if C.LANDFORM_GROUP[k] == g]
+                w = np.array([freq.get(k, 0) for k in ks], float)
+                w = w / w.sum() if w.sum() else np.ones(len(ks)) / len(ks)
+                rows.append({"modelo": m, "contexto": ctx, "nivel": "grupo", "forma": g,
+                             "efeito_parcial_gm2": float(np.dot(w, [pd_cls[k] for k in ks]))})
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------------------------
+# H1.3 Interação
+# ----------------------------------------------------------------------------------------------
+def _setter_numeric(col):
+    def f(X, values):
+        X[col] = values
+        return X
+    return f
+
+
+def _setter_form(fcols):
+    def f(X, values):          # values: matriz n x 6 de indicadoras
+        X[fcols] = values
+        return X
+    return f
+
+
+def friedman_h(predict, X: pd.DataFrame, getj, setj, getk, setk) -> float:
+    """H² de Friedman e Popescu (2008) para o par (j, k), calculada nos n pontos de X."""
+    n = len(X)
+    vj, vk = getj(X), getk(X)
+    rep = pd.concat([X] * n, ignore_index=True)      # bloco i = todos os pontos com o valor do ponto i
+
+    def pd_of(setters):
+        Z = rep.copy()
+        for setter, v in setters:
+            Z = setter(Z, np.repeat(v, n, axis=0) if v.ndim > 1 else np.repeat(v, n))
+        return predict(Z).reshape(n, n).mean(axis=1)
+
+    pj = pd_of([(setj, vj)])
+    pk = pd_of([(setk, vk)])
+    pjk = pd_of([(setj, vj), (setk, vk)])
+    pj, pk, pjk = pj - pj.mean(), pk - pk.mean(), pjk - pjk.mean()
+    return float(np.sum((pjk - pj - pk) ** 2) / np.sum(pjk ** 2))
+
+
+def interaction_h(ds, cfg, pairs=None) -> pd.DataFrame:
+    """Estatística H entre a forma (e atributos locais) e o contexto regional no RF, com distribuição nula aditiva:
+    y* = predição do GAM + resíduos permutados, RF reajustado em y*, H recalculada (h_n_null réplicas)."""
+    cols = ds.cols(*SETS[FULL])
+    fcols = ds.levels["Formas"]
+    ok = ds.df["forma"].notna().to_numpy() & ds.df[C.CONTEXT_VAR].notna().to_numpy()
+    df = ds.df.loc[ok].reset_index(drop=True)
+    X, y = df[cols], df["y"].to_numpy(float)
     rng = np.random.default_rng(cfg.seed)
+    pts = rng.choice(len(df), min(cfg.h_n_points, len(df)), replace=False)
+    Xs = X.iloc[pts].reset_index(drop=True)
+    ctx = C.CONTEXT_VAR
+    get_ctx = lambda Z: Z[ctx].to_numpy(float)
+    pairs = pairs or [("forma", None), ("cti", None), ("slope", None)]
+    gam = make_model("GAM", cfg).fit(X, y)
+    g_pred = np.clip(gam.predict(X), 0, None)
+    resid = y - g_pred
     rows = []
-    # kNNDM: predições fora da amostra com o grupo embaralhado dentro de cada dobra de teste; perda no R² agrupado.
-    fitted = [(fit_predict(model, cfg, X.iloc[tr], v.y[tr], X.iloc[te])[0], te) for tr, te in v.knndm_splits]
-    base = np.full(len(v.y), np.nan)
-    for m, te in fitted:
-        base[te] = np.clip(m.predict(X.iloc[te]), 0, None)
-    r2_base = r2(v.y, base)
-    for g, gc in groups.items():
-        losses = []
-        for _ in range(cfg.n_perm_repeats):
-            perm = np.full(len(v.y), np.nan)
-            for m, te in fitted:
-                Xp = X.iloc[te].copy()
-                Xp[gc] = Xp[gc].to_numpy()[rng.permutation(len(te))]
-                perm[te] = np.clip(m.predict(Xp), 0, None)
-            losses.append(r2_base - r2(v.y, perm))
-        rows.append({"grupo": g, "validacao": "kNNDM", "perda_R2": np.mean(losses),
-                     "inf": np.min(losses), "sup": np.max(losses)})
-    # 70/30: perda média entre partições.
-    per = {g: [] for g in groups}
-    for r, (tr, te) in enumerate(v.random_splits):
-        m, p = fit_predict(model, cfg, X.iloc[tr], v.y[tr], X.iloc[te], seed=cfg.seed + r)
-        rb = r2(v.y[te], p)
-        for g, gc in groups.items():
-            l = []
-            for _ in range(cfg.n_perm_repeats):
-                Xp = X.iloc[te].copy()
-                Xp[gc] = Xp[gc].to_numpy()[rng.permutation(len(te))]
-                l.append(rb - r2(v.y[te], np.clip(m.predict(Xp), 0, None)))
-            per[g].append(np.mean(l))
-    for g, l in per.items():
-        rows.append({"grupo": g, "validacao": "70/30", "perda_R2": np.mean(l),
-                     "inf": np.percentile(l, 2.5), "sup": np.percentile(l, 97.5)})
+    for var, _ in pairs:
+        if var == "forma":
+            getj, setj = (lambda Z: Z[fcols].to_numpy(float)), _setter_form(fcols)
+        else:
+            getj, setj = (lambda Z, v=var: Z[v].to_numpy(float)), _setter_numeric(var)
+        rf = make_model("RF", cfg).fit(X, y)
+        h_obs = friedman_h(lambda Z: rf.predict(Z), Xs.copy(), getj, setj, get_ctx, _setter_numeric(ctx))
+        null = []
+        for b in range(cfg.h_n_null):
+            ystar = np.clip(g_pred + rng.permutation(resid), 0, None)
+            rfb = make_model("RF", cfg, seed=cfg.seed + b + 1).fit(X, ystar)
+            null.append(friedman_h(lambda Z: rfb.predict(Z), Xs.copy(), getj, setj, get_ctx, _setter_numeric(ctx)))
+        null = np.array(null)
+        rows.append({"par": f"{C.LABELS.get(var, var)} × {C.LABELS[ctx]}", "variavel": var, "H2": h_obs,
+                     "H2_nula_mediana": np.median(null), "H2_nula_p95": np.percentile(null, 95),
+                     "p_valor": (np.sum(null >= h_obs) + 1) / (len(null) + 1), "n_pontos": len(Xs),
+                     "n_replicas_nulas": len(null)})
+        print(f"H1.3 H² {var} × {ctx}: {h_obs:.3f} (nula p95 {np.percentile(null, 95):.3f}, p = {rows[-1]['p_valor']:.3f})")
     return pd.DataFrame(rows)
 
 
-# --------------------------------------------------------------------------------------------------
-# T3 — substituição: participação no |SHAP| com e sem clima e posição
-# --------------------------------------------------------------------------------------------------
-def shap_substitution(ds, cfg, sets, model=None):
-    import shap
-    model = model or cfg.ref_model
-    y = ds.df["y"].to_numpy(float)
-    shares, feats, mats = [], [], {}
-    for s in ("Completo (+ posição)", "Completo sem clima e posição"):
-        cols = sets[s]
-        m = make_model(model, cfg)
-        m.fit(ds.df[cols], y)
-        Xi = m.named_steps["imp"].transform(ds.df[cols])
-        sv = np.asarray(shap.TreeExplainer(m.named_steps["model"]).shap_values(Xi))
-        S = pd.DataFrame(sv, columns=cols)
-        mats[s] = (m, S)
-        a = S.abs().mean()
-        g = a.groupby(lambda c: C.group_of(c)).sum()
-        for k, val in (100 * g / g.sum()).items():
-            shares.append({"conjunto": s, "grupo": k, "participacao_pct": val})
-        for c, val in a.items():
-            feats.append({"conjunto": s, "variavel": c, "rotulo": C.label_of(c), "grupo": C.group_of(c),
-                          "shap_medio_abs": val})
-    feats = pd.DataFrame(feats)
-    feats["posto"] = feats.groupby("conjunto")["shap_medio_abs"].rank(ascending=False).astype(int)
-    return pd.DataFrame(shares), feats, mats
-
-
-# --------------------------------------------------------------------------------------------------
-# T4 — sinal local remanescente no resíduo do modelo com contexto regional
-# --------------------------------------------------------------------------------------------------
-def residual_signal(ds, oof_regional, cfg, mask=None, name="Todas") -> pd.DataFrame:
-    mask = np.ones(len(ds.df), bool) if mask is None else np.asarray(mask, bool)
-    df = ds.df.loc[mask].reset_index(drop=True)
-    y, p = df["y"].to_numpy(float), np.asarray(oof_regional)[mask]
-    res = np.log1p(y) - np.log1p(p)            # resíduo relativo (log): menos dominado pelos estoques altos
-    unit = pd.factorize(ds.unit[mask])[0]
-    boot = ClusterBootstrap(unit, cfg.n_boot, cfg.seed)
-    comp = df["compartimento"].to_numpy()
+def residual_by_form_context(ds, oof, cfg) -> pd.DataFrame:
+    """Resíduo relativo do RF sem formas (base, contexto e atributos locais) por grupo de forma e contexto."""
+    res = np.log1p(ds.y) - np.log1p(oof[("RF", NO_FORM)])
+    df = ds.df.assign(res=res)
     rows = []
-    for c in C.TERRAIN_LOCAL + C.TERRAIN_HILLSLOPE:
-        if c not in df:
-            continue
-        x = df[c].to_numpy(float)
-        ok = np.isfinite(x)
-        xr, rr = x.copy(), res.copy()
-        # versão dentro do compartimento: retira a média de cada compartimento das duas variáveis
-        for k in np.unique(comp):
-            s = comp == k
-            xr[s] = x[s] - np.nanmean(x[s])
-            rr[s] = res[s] - res[s].mean()
-        f = lambda a, b: spearmanr(a, b, nan_policy="omit").statistic
-        lo, hi = boot.ci(f, x, res)
-        lo_w, hi_w = boot.ci(f, xr, rr)
-        rows.append({"subconjunto": name, "variavel": c, "rotulo": C.label_of(c), "escala": C.group_of(c),
-                     "n": int(ok.sum()), "rho": f(x, res), "rho_inf": lo, "rho_sup": hi,
-                     "rho_dentro_comp": f(xr, rr), "rho_dentro_inf": lo_w, "rho_dentro_sup": hi_w})
+    for (ctx, g), s in df.dropna(subset=["forma_grupo", "contexto"]).groupby(["contexto", "forma_grupo"]):
+        e = s["res"].to_numpy()
+        rng = np.random.default_rng(cfg.seed)
+        b = [rng.choice(e, len(e)).mean() for _ in range(1000)]
+        rows.append({"contexto": ctx, "forma": g, "n": len(e), "residuo_medio_log": e.mean(),
+                     "inf": np.percentile(b, 2.5), "sup": np.percentile(b, 97.5)})
     return pd.DataFrame(rows)
 
 
-# --------------------------------------------------------------------------------------------------
-# T6 — limite de detecção: efeito catenário sintético de magnitude conhecida
-# --------------------------------------------------------------------------------------------------
-def catena_index(df: pd.DataFrame) -> np.ndarray:
-    """Índice de posição acumuladora: média de z(CTI), −z(declividade) e −z(TPI 3 × 3), padronizada.
-    Valores altos = posições côncavas, de baixa declividade e úmidas (acúmulo esperado de COS)."""
-    z = lambda s: (s - s.mean()) / s.std()
-    c = pd.concat([z(df["cti"]), -z(df["slope"]), -z(df["tpi"])], axis=1).mean(axis=1, skipna=True)
-    return ((c - c.mean()) / c.std()).fillna(0).to_numpy()
+def heterogeneity_of_form_effect(fo: pd.DataFrame, ds, oof, cfg) -> pd.DataFrame:
+    """Diferença entre o maior e o menor rho da ordem das formas entre contextos (resíduo ajustado). A amplitude é
+    sempre positiva, então o teste compara o valor observado com a distribuição obtida ao permutar o contexto entre
+    os pixels (nula de efeito da forma igual em todos os contextos)."""
+    res = np.log1p(ds.y) - np.log1p(oof[("RF", "Base + Regional")])
+    df = ds.df
+    rank = df["forma_rank"].to_numpy(float)
+    ctx = df["contexto"].to_numpy(object)
+    ok = np.isfinite(rank) & pd.notna(ctx)
+    r, e, c, u = rank[ok], res[ok], ctx[ok], pd.factorize(ds.unit[ok])[0]
+
+    def amp(cc):
+        vals = [spearman(r[cc == k], e[cc == k]) for k in C.CONTEXT_LABELS if (cc == k).sum() > 10]
+        return np.nanmax(vals) - np.nanmin(vals)
+
+    obs = amp(c)
+    # Permuta o contexto por pixel, para que perfis do mesmo pixel continuem juntos.
+    unit_ctx = pd.Series(c).groupby(u).first().to_numpy()
+    rng = np.random.default_rng(cfg.seed)
+    null = np.array([amp(rng.permutation(unit_ctx)[u]) for _ in range(max(cfg.n_boot // 2, 200))])
+    return pd.DataFrame([{"medida": "amplitude do rho da ordem das formas entre contextos", "valor": obs,
+                          "nula_mediana": np.median(null), "nula_p95": np.percentile(null, 95),
+                          "p_valor": (np.sum(null >= obs) + 1) / (len(null) + 1)}])
 
 
-def detection_limit(ds, designs, cfg, sets, mask=None, name="Todas", model=None) -> pd.DataFrame:
-    """Injeta y* = y + δ·DP(y)·índice catenário e mede se a ablação (ΔR² do relevo local + vertente sobre o
-    modelo regional, kNNDM) e o teste do resíduo detectam o efeito. O índice é calculado com as covariáveis
-    extraídas, então o resultado é o melhor caso: sem erro posicional."""
-    model = model or cfg.ref_model
-    v = View(ds, designs, cfg, mask, name)
-    ci = catena_index(v.df)
-    sd = v.y.std()
-    reg, full = sets["Base + regional"], sets["Base + relevo (3 escalas)"]
-    rows = []
-    for d in cfg.injection_deltas:
-        ys = np.clip(v.y + d * sd * ci, 0, None)
-        o_reg = oof_predictions(model, cfg, v.X(reg), ys, v.knndm_splits)
-        o_full = oof_predictions(model, cfg, v.X(full), ys, v.knndm_splits)
-        dr2, lo, hi = paired_delta_oof(ys, o_reg, o_full, v.boot)
-        res = np.log1p(ys) - np.log1p(o_reg)
-        f = lambda a, b: spearmanr(a, b).statistic
-        rlo, rhi = v.boot.ci(f, ci, res)
-        inj = ys - v.y
-        rows.append({"subconjunto": name, "delta_DP": d, "efeito_gm2_por_DP_indice": d * sd,
-                     # fração da variância do alvo sintético explicada pelo componente injetado (inclui a covariância
-                     # com o estoque real: o índice catenário já se correlaciona com o estoque observado)
-                     "var_injetada_pct": 100 * (1 - np.var(ys - inj) / np.var(ys)) if d > 0 else 0.0,
-                     "R2_regional": r2(ys, o_reg), "R2_com_local": r2(ys, o_full),
-                     "dR2_kNNDM": dr2, "dR2_inf": lo, "dR2_sup": hi, "detecta_ablacao": lo > 0,
-                     "rho_residuo": f(ci, res), "rho_inf": rlo, "rho_sup": rhi, "detecta_residuo": rlo > 0})
-        print(f"[{name}] δ = {d:.2f} DP: ΔR² = {dr2:.3f} [{lo:.3f}; {hi:.3f}]; ρ resíduo = {rows[-1]['rho_residuo']:.2f}")
-    return pd.DataFrame(rows)
+# ----------------------------------------------------------------------------------------------
+# Árvore descritiva e matriz de conhecimento
+# ----------------------------------------------------------------------------------------------
+def cart_description(ds, cfg, n_boot=200):
+    from sklearn.tree import export_text
+    cols = ds.cols(*SETS[FULL])
+    m = make_model("CART", cfg).fit(ds.df[cols], ds.y)
+    text = export_text(m.named_steps["model"], feature_names=cols, decimals=1)
+    level_of = {c: lv for lv, cs in ds.levels.items() for c in cs}
+    rng = np.random.default_rng(cfg.seed)
+    roots = []
+    for _ in range(n_boot):
+        s = rng.choice(len(ds.y), len(ds.y), replace=True)
+        t = make_model("CART", cfg).fit(ds.df[cols].iloc[s], ds.y[s]).named_steps["model"].tree_
+        roots += [cols[t.feature[0]]] + [cols[f] for f in t.feature[[t.children_left[0], t.children_right[0]]] if f >= 0]
+    freq = (pd.Series(roots).value_counts(normalize=True).rename("frequencia").rename_axis("variavel").reset_index())
+    freq["nivel"] = freq["variavel"].map(level_of)
+    return m, text, freq
 
 
-def scale_separability(ds, designs, cfg, mask=None, name="Todas", model=None) -> pd.DataFrame:
-    """Quanto de cada atributo local e de vertente (e do índice catenário) é previsível pelo relevo regional
-    (R² kNNDM de um RF que prevê o atributo a partir das covariáveis do relevo regional). Valores altos significam
-    que, nesta amostra e resolução, a escala local não é separável da regional: a ablação 'local além do regional'
-    não consegue atribuir a ele um efeito que o regional também representa."""
-    model = model or cfg.ref_model
-    v = View(ds, designs, cfg, mask, name)
-    reg = [c for c in C.TERRAIN_REGIONAL if c in v.df]
-    targets = {c: v.df[c].to_numpy(float) for c in C.TERRAIN_LOCAL + C.TERRAIN_HILLSLOPE if c in v.df}
-    targets["indice_catenario"] = catena_index(v.df)
-    rows = []
-    for c, t in targets.items():
-        ok = np.isfinite(t)
-        if ok.sum() < 50:
-            continue
-        sp = [(tr[ok[tr]], te[ok[te]]) for tr, te in v.knndm_splits]
-        Xr = v.df[reg]
-        oof = np.full(len(t), np.nan)
-        for tr, te in sp:
-            m = make_model(model, cfg)
-            m.fit(Xr.iloc[tr], t[tr])
-            oof[te] = m.predict(Xr.iloc[te])
-        rows.append({"subconjunto": name, "variavel": c, "rotulo": C.label_of(c) if c in C.LABELS else "Índice catenário",
-                     "escala": C.group_of(c) if c in C.GROUP_OF else "Índice", "R2_previsto_pelo_regional": r2(t[ok], oof[ok])})
-    return pd.DataFrame(rows)
-
-
-# --------------------------------------------------------------------------------------------------
-# T7 — não estacionariedade: sinal dos atributos de relevo em modelos ajustados dentro de cada compartimento
-# --------------------------------------------------------------------------------------------------
-def ale_1d(predict, X: pd.DataFrame, f: str, n_bins: int = 10) -> pd.DataFrame:
+def ale_1d(predict, X: pd.DataFrame, f: str, n_bins: int = 8):
     x = X[f].to_numpy(float)
     ok = np.isfinite(x)
     edges = np.unique(np.quantile(x[ok], np.linspace(0, 1, n_bins + 1)))
     if len(edges) < 3:
-        return pd.DataFrame(columns=["x", "ale"])
+        return None
     idx = np.clip(np.searchsorted(edges, x, side="right") - 1, 0, len(edges) - 2)
-    eff, cnt = [], []
+    eff = []
     for k in range(len(edges) - 1):
         s = ok & (idx == k)
         if not s.any():
-            eff.append(0.0); cnt.append(0); continue
+            eff.append(0.0)
+            continue
         lo, hi = X.loc[s].copy(), X.loc[s].copy()
         lo[f], hi[f] = edges[k], edges[k + 1]
-        eff.append(float(np.mean(predict(hi) - predict(lo)))); cnt.append(int(s.sum()))
-    ale = np.concatenate([[0.0], np.cumsum(eff)])
-    cnt = np.asarray(cnt)
-    ale -= np.sum((ale[:-1] + ale[1:]) / 2 * cnt) / max(cnt.sum(), 1)
-    return pd.DataFrame({"x": edges, "ale": ale})
+        eff.append(float(np.mean(predict(hi) - predict(lo))))
+    return edges, np.concatenate([[0.0], np.cumsum(eff)])
 
 
-TERRAIN_T7 = ["cti", "slope", "tpi", "curv_min", "curv_max", "hand", "valleydepth", "tpi_1000m", "elevation"]
-
-
-def compartment_stability(ds, cfg, cols, variables=TERRAIN_T7, model=None) -> pd.DataFrame:
-    """Para cada compartimento com n suficiente: B reamostragens bootstrap, um modelo por reamostragem, sinal da
-    curva ALE (ρ de Spearman entre x e ALE). Retorna a fração de reamostragens com sinal + e − e a amplitude.
-    Sinal estável e de mesmo sentido em todos = efeito comum; estável e oposto = não estacionário;
-    instável = sem sinal detectável naquele compartimento."""
-    model = model or cfg.ref_model
+def knowledge_matrix(ds, designs, cfg, part_eff: pd.DataFrame) -> pd.DataFrame:
+    """Para cada variável de relevo: importância por permutação no RF sob kNNDM e sinal do efeito (ALE) em cada
+    contexto. Daí o papel sugerido na estrutura do Capítulo 3."""
+    cols = ds.cols(*SETS[FULL])
+    X, y = ds.df[cols], ds.y
     rng = np.random.default_rng(cfg.seed)
+    fitted = []
+    base = np.full(len(y), np.nan)
+    for tr, te in designs.knndm_splits():
+        m = make_model("RF", cfg).fit(X.iloc[tr], y[tr])
+        base[te] = m.predict(X.iloc[te])
+        fitted.append((m, te))
+    r0 = r2(y, base)
+    full = make_model("RF", cfg).fit(X, y)
+    variables = [(v, "Local") for v in ds.levels["Local"]] + [(v, "Regional") for v in ds.levels["Regional"]] + \
+                [("forma", "Formas")]
     rows = []
-    for comp, idx in ds.df.groupby("compartimento").groups.items():
-        idx = np.asarray(idx)
-        if len(idx) < cfg.min_n_compartment or comp == "sem classe":
-            continue
-        sub = ds.df.loc[idx].reset_index(drop=True)
-        store = {v: [] for v in variables if v in cols}
-        for b in range(cfg.n_boot_compartment):
-            s = rng.choice(len(sub), len(sub), replace=True)
-            m = make_model(model, cfg, seed=cfg.seed + b)
-            m.fit(sub.loc[s, cols], sub.loc[s, "y"])
-            for v in store:
-                cur = ale_1d(m.predict, sub[cols], v)
-                if len(cur) >= 3:
-                    store[v].append((spearmanr(cur["x"], cur["ale"]).statistic, cur["ale"].max() - cur["ale"].min()))
-        for v, vals in store.items():
-            if not vals:
-                continue
-            rho = np.array([a for a, _ in vals]); amp = np.array([b for _, b in vals])
-            rows.append({"compartimento": comp, "n": len(idx), "variavel": v, "rotulo": C.label_of(v),
-                         "escala": C.group_of(v), "frac_positivo": np.mean(rho >= 0.5),
-                         "frac_negativo": np.mean(rho <= -0.5), "amplitude_mediana_gm2": np.median(amp)})
-        print(f"T7: {comp} (n = {len(idx)}) pronto")
+    for v, lv in variables:
+        vc = ds.levels["Formas"] if v == "forma" else [v]
+        losses = []
+        for _ in range(cfg.n_perm_repeats):
+            p = np.full(len(y), np.nan)
+            for m, te in fitted:
+                Xp = X.iloc[te].copy()
+                Xp[vc] = Xp[vc].to_numpy()[rng.permutation(len(te))]
+                p[te] = m.predict(Xp)
+            losses.append(r0 - r2(y, p))
+        signs = {}
+        if v == "forma":
+            g = part_eff[(part_eff.modelo == "RF") & (part_eff.nivel == "grupo")]
+            for ctx in C.CONTEXT_LABELS:
+                s = g[g.contexto == ctx].set_index("forma").reindex(C.GROUP_ORDER)["efeito_parcial_gm2"]
+                signs[ctx] = spearman([1, 2, 3], s.to_numpy(), min_n=3) if s.notna().all() else np.nan
+        else:
+            for ctx in C.CONTEXT_LABELS:
+                sub = X[(ds.df["contexto"] == ctx).to_numpy()]
+                a = ale_1d(full.predict, sub.reset_index(drop=True), v) if len(sub) > 30 else None
+                signs[ctx] = spearman(a[0], a[1], min_n=3) if a else np.nan
+        sg = np.array([signs[c] for c in C.CONTEXT_LABELS], float)
+        if np.mean(losses) <= 0:
+            papel = "sem contribuição na transferência"
+        elif lv == "Regional":
+            papel = "descritor do contexto regional"
+        elif np.all(sg >= 0.5) or np.all(sg <= -0.5):
+            papel = "efeito comum aos contextos (restrição de forma)"
+        elif np.nanmax(sg) >= 0.5 and np.nanmin(sg) <= -0.5:
+            papel = "efeito que muda de sinal com o contexto (hierárquico)"
+        else:
+            papel = "efeito que muda de intensidade com o contexto (hierárquico)"
+        rows.append({"variavel": v, "rotulo": C.LABELS.get(v, v), "nivel": C.LEVEL_LABEL[lv],
+                     "perda_R2_kNNDM": np.mean(losses), "perda_min": np.min(losses), "perda_max": np.max(losses),
+                     **{f"sinal_{c}": signs[c] for c in C.CONTEXT_LABELS}, "papel_no_capitulo_3": papel})
+    return pd.DataFrame(rows).sort_values("perda_R2_kNNDM", ascending=False)
+
+
+# ----------------------------------------------------------------------------------------------
+# Síntese das hipóteses
+# ----------------------------------------------------------------------------------------------
+def synthesis(delta, did, fo_obs, fo_model, hstat, het) -> pd.DataFrame:
+    fmt = lambda v, lo, hi: f"{v:+.3f} [{lo:+.3f}; {hi:+.3f}]"
+    rows = []
+    d = delta.set_index(["modelo", "conjunto", "referencia"])
+    for m in C.MODELS:
+        for s, ref, txt in [("Base + Regional", "Base", "contexto regional sobre a base"),
+                            ("Base + Regional + Local", "Base + Regional", "atributos locais além do contexto"),
+                            ("Base + Regional + Formas", "Base + Regional", "formas além do contexto")]:
+            r = d.loc[(m, s, ref)]
+            rows.append({"hipotese": "H1.1", "evidencia": f"{C.MODEL_LABEL[m]}, ΔR² kNNDM, {txt}",
+                         "observado": fmt(r.dR2_kNNDM, r.dR2_kNNDM_inf, r.dR2_kNNDM_sup),
+                         "efeito_presente": bool(r.dR2_kNNDM_inf > 0)})
+    for _, r in fo_obs.iterrows():
+        rows.append({"hipotese": "H1.2", "evidencia": f"Ordem das formas, {r.variavel}, {r.contexto}",
+                     "observado": fmt(r.rho_ordem, r.rho_inf, r.rho_sup), "efeito_presente": bool(r.rho_inf > 0)})
+    om = fo_model[(fo_model.medida == "rho_ordem_predita") & (fo_model.contexto == "Todos os contextos")]
+    for _, r in om.iterrows():
+        rows.append({"hipotese": "H1.2", "evidencia": f"Ordem das formas nas predições kNNDM, {C.MODEL_LABEL[r.modelo]}",
+                     "observado": f"{r.valor:+.3f}", "efeito_presente": bool(r.valor >= 0.1)})
+    for _, r in hstat.iterrows():
+        rows.append({"hipotese": "H1.3", "evidencia": f"H² de Friedman, {r.par} (nula aditiva)",
+                     "observado": f"{r.H2:.3f} (p95 nula {r.H2_nula_p95:.3f}; p = {r.p_valor:.3f})",
+                     "efeito_presente": bool(r.p_valor < 0.05)})
+    for _, r in did.iterrows():
+        rows.append({"hipotese": "H1.3", "evidencia": f"Ganho do RF menos ganho do GAM, {r.conjunto} vs contexto",
+                     "observado": fmt(r.dif_RF_menos_GAM_kNNDM, r.inf_kNNDM, r.sup_kNNDM),
+                     "efeito_presente": bool(r.inf_kNNDM > 0)})
+    for _, r in het.iterrows():
+        rows.append({"hipotese": "H1.3", "evidencia": "Amplitude do efeito da forma entre contextos (permutação)",
+                     "observado": f"{r.valor:.3f} (p95 nula {r.nula_p95:.3f}; p = {r.p_valor:.3f})",
+                     "efeito_presente": bool(r.p_valor < 0.05)})
     return pd.DataFrame(rows)
-
-
-# --------------------------------------------------------------------------------------------------
-# Diagnóstico espacial dos resíduos: Moran e dissimilaridade (AOA)
-# --------------------------------------------------------------------------------------------------
-def morans_i(values, xy, k=8, n_perm=999, seed=0) -> Tuple[float, float]:
-    from sklearn.neighbors import NearestNeighbors
-    z = np.asarray(values, float) - np.mean(values)
-    nn = NearestNeighbors(n_neighbors=k + 1).fit(xy).kneighbors(xy, return_distance=False)[:, 1:]
-    I = lambda zz: (len(zz) / (len(zz) * k)) * np.sum(zz[:, None] * zz[nn]) / np.sum(zz ** 2)
-    obs = I(z)
-    rng = np.random.default_rng(seed)
-    perm = np.array([I(rng.permutation(z)) for _ in range(n_perm)])
-    return obs, (np.sum(perm >= obs) + 1) / (n_perm + 1)
-
-
-class AOA:
-    """Índice de dissimilaridade (Meyer e Pebesma, 2021), com pesos = |SHAP| médio das covariáveis."""
-
-    def __init__(self, X: pd.DataFrame, weights: pd.Series, folds: np.ndarray):
-        from scipy.spatial.distance import pdist
-        from sklearn.neighbors import NearestNeighbors
-        self.cols = list(X.columns)
-        self.med = X.median()
-        Xf = X.fillna(self.med)
-        self.mu, self.sd = Xf.mean(), Xf.std(ddof=0).replace(0, 1)
-        w = weights.reindex(self.cols).fillna(0)
-        self.w = (w / w.sum()).to_numpy()
-        T = self._scale(Xf)
-        self.dbar = pdist(T).mean()
-        di = np.empty(len(T))
-        for f in np.unique(folds):
-            te, tr = folds == f, folds != f
-            di[te] = NearestNeighbors(n_neighbors=1).fit(T[tr]).kneighbors(T[te])[0][:, 0] / self.dbar
-        self.di_cv = di
-        q1, q3 = np.percentile(di, [25, 75])
-        self.threshold = di[di <= q3 + 1.5 * (q3 - q1)].max()
-        self.nn = NearestNeighbors(n_neighbors=1).fit(T)
-
-    def _scale(self, X):
-        return ((X[self.cols].fillna(self.med) - self.mu) / self.sd).to_numpy() * self.w
-
-    def di(self, X):
-        return self.nn.kneighbors(self._scale(X))[0][:, 0] / self.dbar

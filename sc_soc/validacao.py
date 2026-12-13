@@ -1,5 +1,5 @@
 """Desenhos de validação: kNNDM (transferência), partições aleatórias 70/30 por pixel (interpolação) e
-compartimento de fora (transferência entre contextos). Todas as dobras usam o pixel de 90 m como unidade:
+contexto regional de fora (transferência entre contextos, Capítulo 3). Todas as dobras usam o pixel de 90 m como unidade:
 amostras do mesmo pixel nunca ficam em treino e teste ao mesmo tempo."""
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ Split = Tuple[np.ndarray, np.ndarray]
 class Designs:
     knndm_folds: np.ndarray            # dobra de cada amostra
     random_splits: List[Split]         # partições 70/30
-    compartment_folds: np.ndarray      # código do compartimento de cada amostra
+    compartment_folds: np.ndarray      # tercil de contexto regional de cada amostra
     distances: dict                    # distribuições de distância ao vizinho de treino (m)
     knndm_trace: pd.DataFrame
     knndm_q: int
@@ -99,13 +99,13 @@ def build_designs(ds, cfg, grid: Optional[pd.DataFrame] = None) -> Designs:
     gss = GroupShuffleSplit(n_splits=cfg.n_random_reps, test_size=cfg.random_test_size, random_state=cfg.seed)
     random_splits = list(gss.split(np.zeros(len(ds.df)), groups=ds.unit))
 
-    comp_codes = pd.factorize(ds.df["compartimento"])[0]
+    comp_codes = pd.factorize(ds.df["contexto"].fillna("sem contexto"))[0]
     unit_comp = pd.Series(comp_codes).groupby(ds.unit).first().to_numpy()
     rng = np.random.default_rng(cfg.seed)
     g_random = nn_dist_cv(ds.unit_xy, rng.integers(0, cfg.k_folds, len(ds.unit_xy)))
     g_comp = nn_dist_cv(ds.unit_xy, unit_comp)
     distances = {"Predição → amostras (uso do mapa)": g_ij, "Partição aleatória": g_random,
-                 "kNNDM": g_knndm, "Compartimento de fora": g_comp}
+                 "kNNDM": g_knndm, "Contexto de fora": g_comp}
     return Designs(knndm_folds=knndm_folds, random_splits=random_splits, compartment_folds=comp_codes,
                    distances=distances, knndm_trace=trace, knndm_q=q)
 
