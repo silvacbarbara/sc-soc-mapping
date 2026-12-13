@@ -105,7 +105,7 @@ quando o limite inferior do IC é maior que zero.
 """)
 code(r"""
 P.h11_escala(cfg)
-display(tab("t03_H11_desempenho.csv")[["modelo", "conjunto", "R2_kNNDM", "R2_kNNDM_inf", "R2_kNNDM_sup", "R2_aleatoria"]].round(3))
+display(tab("t03_H11_desempenho.csv")[["modelo", "conjunto", "R2_kNNDM", "R2_inf_kNNDM", "R2_sup_kNNDM", "R2_aleatoria"]].round(3))
 display(tab("t04_H11_delta_R2.csv").round(3))
 fig("fig03_ablacao_niveis.png")
 """)
