@@ -14,7 +14,7 @@ doutorado, Universidade de Brasília (UnB).
 | `notebooks/etapa1_relevo_cos.ipynb` | **Capítulo 2 (V025)**: três níveis de relevo (atributos locais, formas, contexto regional), aditivo penalizado e Random Forest, hipóteses H1.1 a H1.3 (Colab) |
 | `sc_soc/` | Pacote chamado pelo notebook: `alvo.py` (harmonização das profundidades), `dados.py` (níveis do relevo e contexto), `validacao.py` (kNNDM e partições aleatórias), `modelos.py` (GAM, RF, árvore), `etapa1.py` (H1.1 a H1.3, matriz de conhecimento), `figuras.py`, `pipeline.py` |
 | `tools/build_notebook.py` | Gera o notebook da Etapa 1 |
-| `notebooks/artigo1_modelagem.ipynb` | Versão anterior (V024), mantida para referência: média de estoques de profundidades diferentes, hiperparâmetros ajustados nas dobras de avaliação |
+| `notebooks/arquivo/artigo1_modelagem_v024.ipynb` | Versão anterior (seis modelos, VIF, UBR), mantida só como registro. Não usar |
 | `docs/01_environmental_covariates_changelog.md` | Alterações metodológicas entre versões do script 01 |
 
 ## Fluxo
