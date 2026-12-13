@@ -60,8 +60,23 @@ GAM_KNOTS = 5                                          # nós por covariável nu
 GAM_ALPHAS = tuple(10.0 ** k for k in range(-2, 5))    # penalização escolhida por GCV só no treino
 RF_PARAMS = {"n_estimators": 500, "min_samples_leaf": 5, "max_features": 0.33}
 CART_PARAMS = {"max_depth": 3, "min_samples_leaf": 30}
-MODELS = ["GAM", "RF"]
-MODEL_LABEL = {"GAM": "Aditivo penalizado", "RF": "Random Forest"}
+# Boosting com a mesma configuração nas três variantes; muda só o que pode interagir (H1.3). O número de iterações
+# sai de parada antecipada numa validação interna de 15 % do treino de cada dobra (nunca das dobras de avaliação):
+# com cerca de 700 perfis e alvo de cauda longa, um número fixo de iterações sobreajusta.
+GBM_PARAMS = {"max_iter": 1000, "learning_rate": 0.03, "max_leaf_nodes": 8, "min_samples_leaf": 30,
+              "l2_regularization": 1.0, "early_stopping": True, "validation_fraction": 0.15,
+              "n_iter_no_change": 30}
+# Interações dirigidas pela teoria: variável de relevo local ou forma com o contexto regional.
+INTERACTION_PAIRS = [("forma", "rough_scale"), ("cti", "rough_scale"), ("slope", "rough_scale")]
+
+MODELS = ["GAM", "RF"]                                   # ablação por nível (H1.1)
+LENSES = ["GAM", "CART", "RF", "GBM_restrito"]           # quatro estruturas, quatro suposições sobre a paisagem
+GBM_VARIANTS = ["GBM_aditivo", "GBM_restrito", "GBM_livre"]   # teste da H1.3
+MODEL_LABEL = {"GAM": "Aditivo penalizado", "RF": "Random Forest", "CART": "Árvore única",
+               "GBM_aditivo": "Boosting aditivo", "GBM_restrito": "Boosting com interação dirigida",
+               "GBM_livre": "Boosting irrestrito"}
+LENS_ASSUMPTION = {"GAM": "gradiente contínuo e separável", "CART": "limiares e compartimentos",
+                   "RF": "interações sem estrutura prévia", "GBM_restrito": "interação relevo × contexto regional"}
 
 
 @dataclass
@@ -111,6 +126,9 @@ class Config:
         for d in ("", "tabelas", "figuras", "dados"):
             (p / d).mkdir(parents=True, exist_ok=True)
         return p
+
+    def gbm_params(self) -> dict:
+        return dict(GBM_PARAMS)
 
     def rf_params(self) -> dict:
         p = dict(RF_PARAMS)

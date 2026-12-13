@@ -7,7 +7,9 @@ H1.2 Formas ...... ordem dispersora < transição < acumuladora no estoque obser
 H1.3 Interação ... (a) estatística H de Friedman entre forma e contexto regional no RF, comparada com uma
                    distribuição nula aditiva; (b) diferença entre o ganho do relevo no RF e no GAM; (c) resíduo do
                    modelo sem formas por forma e contexto.
-Matriz ........... papel de cada variável de relevo na estrutura do Capítulo 3.
+                   (d) principal: boosting aditivo contra boosting com interação dirigida (mesma família).
+Lentes ........... quatro estruturas como suposições diferentes sobre a paisagem: o que cada uma aprende, se a
+                   relação é estável entre dobras e se concorda entre estruturas. Daí o papel no Capítulo 3.
 """
 from __future__ import annotations
 
@@ -298,21 +300,38 @@ def heterogeneity_of_form_effect(fo: pd.DataFrame, ds, oof, cfg) -> pd.DataFrame
 # ----------------------------------------------------------------------------------------------
 # Árvore descritiva e matriz de conhecimento
 # ----------------------------------------------------------------------------------------------
-def cart_description(ds, cfg, n_boot=200):
+def cart_description(ds, cfg, designs=None, n_boot=200):
+    """Árvore rasa com todos os perfis e sua estabilidade: em reamostragens por pixel e nas dobras kNNDM, com que
+    frequência cada variável abre a árvore (raiz) ou aparece até a profundidade 2, e onde fica o limiar da raiz."""
     from sklearn.tree import export_text
     cols = ds.cols(*SETS[FULL])
-    m = make_model("CART", cfg).fit(ds.df[cols], ds.y)
+    X, y = ds.df[cols].reset_index(drop=True), ds.y
+    m = make_model("CART", cfg).fit(X, y)
     text = export_text(m.named_steps["model"], feature_names=cols, decimals=1)
     level_of = {c: lv for lv, cs in ds.levels.items() for c in cs}
     rng = np.random.default_rng(cfg.seed)
-    roots = []
-    for _ in range(n_boot):
-        s = rng.choice(len(ds.y), len(ds.y), replace=True)
-        t = make_model("CART", cfg).fit(ds.df[cols].iloc[s], ds.y[s]).named_steps["model"].tree_
-        roots += [cols[t.feature[0]]] + [cols[f] for f in t.feature[[t.children_left[0], t.children_right[0]]] if f >= 0]
-    freq = (pd.Series(roots).value_counts(normalize=True).rename("frequencia").rename_axis("variavel").reset_index())
-    freq["nivel"] = freq["variavel"].map(level_of)
-    return m, text, freq
+    members = pd.Series(np.arange(len(y))).groupby(ds.unit).apply(np.asarray).tolist()
+    samples = [np.concatenate([members[j] for j in rng.integers(0, len(members), len(members))]) for _ in range(n_boot)]
+    if designs is not None:
+        samples += [tr for tr, _ in designs.knndm_splits()]
+    roots, upto2 = [], []
+    for sidx in samples:
+        t = make_model("CART", cfg).fit(X.iloc[sidx], y[sidx]).named_steps["model"].tree_
+        if t.feature[0] < 0:
+            continue
+        roots.append((cols[t.feature[0]], t.threshold[0]))
+        kids = [t.children_left[0], t.children_right[0]]
+        upto2 += [cols[t.feature[0]]] + [cols[t.feature[k]] for k in kids if t.feature[k] >= 0]
+    r = pd.DataFrame(roots, columns=["variavel", "limiar"])
+    out = (r.groupby("variavel")["limiar"].agg(freq_raiz="size", limiar_mediana="median",
+                                               limiar_p25=lambda v: v.quantile(.25), limiar_p75=lambda v: v.quantile(.75))
+           .reset_index())
+    out["freq_raiz"] = out["freq_raiz"] / len(r)
+    f2 = pd.Series(upto2).value_counts().div(len(r)).rename("freq_ate_prof_2").rename_axis("variavel").reset_index()
+    out = f2.merge(out, on="variavel", how="left").fillna({"freq_raiz": 0.0})
+    out.insert(1, "nivel", out["variavel"].map(lambda c: C.LEVEL_LABEL.get(level_of.get(c, ""), level_of.get(c, ""))))
+    out["n_reamostragens"] = len(r)
+    return m, text, out.sort_values(["freq_raiz", "freq_ate_prof_2"], ascending=False)
 
 
 def ale_1d(predict, X: pd.DataFrame, f: str, n_bins: int = 8):
@@ -334,65 +353,236 @@ def ale_1d(predict, X: pd.DataFrame, f: str, n_bins: int = 8):
     return edges, np.concatenate([[0.0], np.cumsum(eff)])
 
 
-def knowledge_matrix(ds, designs, cfg, part_eff: pd.DataFrame) -> pd.DataFrame:
-    """Para cada variável de relevo: importância por permutação no RF sob kNNDM e sinal do efeito (ALE) em cada
-    contexto. Daí o papel sugerido na estrutura do Capítulo 3."""
+# ----------------------------------------------------------------------------------------------
+# Lentes: o que cada estrutura aprende da relação entre relevo e COS
+# ----------------------------------------------------------------------------------------------
+def _fold_fits(name, cfg, X, y, splits):
+    fits, oof = [], np.full(len(y), np.nan)
+    for tr, te in splits:
+        m = make_model(name, cfg).fit(X.iloc[tr], y[tr])
+        oof[te] = np.clip(m.predict(X.iloc[te]), 0, None)
+        fits.append((m, te))
+    return fits, oof
+
+
+def _perm_loss(fits, X, y, p0, cols, reps, rng, boot):
+    """Perda de R² sob kNNDM ao permutar juntas as colunas `cols` dentro de cada dobra de teste. IC por bootstrap
+    de pixels sobre as predições (permutações repetidas `reps` vezes)."""
+    P = np.full((len(y), reps), np.nan)
+    for m, te in fits:
+        blocks = []
+        for _ in range(reps):
+            Xp = X.iloc[te].copy()
+            Xp[cols] = Xp[cols].to_numpy()[rng.permutation(len(te))]
+            blocks.append(Xp)
+        P[te] = np.clip(m.predict(pd.concat(blocks, ignore_index=True)), 0, None).reshape(reps, len(te)).T
+    fn = lambda yy, a, B: r2(yy, a) - np.mean([r2(yy, B[:, k]) for k in range(B.shape[1])])
+    lo, hi = boot.ci(fn, y, p0, P)
+    return fn(y, p0, P), lo, hi
+
+
+def _ale_batch(predict, X: pd.DataFrame, f: str, edges: np.ndarray) -> np.ndarray:
+    """ALE de primeira ordem com limites fixos (comparáveis entre dobras e estruturas), centrado na média dos
+    perfis. Uma única chamada de predição por variável."""
+    x = X[f].to_numpy(float)
+    ok = np.isfinite(x)
+    idx = np.clip(np.searchsorted(edges, x, side="right") - 1, 0, len(edges) - 2)
+    lo, hi, who = [], [], []
+    for k in range(len(edges) - 1):
+        s = np.where(ok & (idx == k))[0]
+        if len(s) == 0:
+            continue
+        a, b = X.iloc[s].copy(), X.iloc[s].copy()
+        a[f], b[f] = edges[k], edges[k + 1]
+        lo.append(a), hi.append(b), who.append(np.full(len(s), k))
+    who = np.concatenate(who)
+    pr = predict(pd.concat(lo + hi, ignore_index=True))
+    d = pr[len(who):] - pr[:len(who)]
+    eff = np.array([d[who == k].mean() if (who == k).any() else 0.0 for k in range(len(edges) - 1)])
+    curve = np.concatenate([[0.0], np.cumsum(eff)])
+    # centra pela média dos perfis (valor do ALE interpolado em cada perfil)
+    return curve - np.interp(x[ok], edges, curve).mean()
+
+
+def _form_effect(predict, X: pd.DataFrame, fcols, freq) -> np.ndarray:
+    """Efeito parcial dos três grupos funcionais (média das classes ponderada pela frequência), centrado."""
+    blocks = []
+    for k in C.CLASS_ORDER:
+        Z = X.copy()
+        Z[fcols] = 0.0
+        Z[f"forma__{k}"] = 1.0
+        blocks.append(Z)
+    pr = predict(pd.concat(blocks, ignore_index=True)).reshape(len(C.CLASS_ORDER), len(X)).mean(axis=1)
+    cls = dict(zip(C.CLASS_ORDER, pr))
+    out = []
+    for g in C.GROUP_ORDER:
+        ks = [k for k in C.CLASS_ORDER if C.LANDFORM_GROUP[k] == g]
+        w = np.array([freq.get(k, 0) for k in ks], float)
+        w = w / w.sum() if w.sum() else np.ones(len(ks)) / len(ks)
+        out.append(float(np.dot(w, [cls[k] for k in ks])))
+    out = np.array(out)
+    return out - out.mean()
+
+
+def _sign(rho, thr=0.5):
+    return 0 if not np.isfinite(rho) or abs(rho) < thr else int(np.sign(rho))
+
+
+def _papel(lv, loss_inf, sg_ctx):
+    sg = np.array(sg_ctx, float)
+    if not loss_inf > 0:
+        return "sem contribuição na transferência"
+    if lv == "Regional":
+        return "descritor do contexto regional"
+    if np.all(sg >= 0.5) or np.all(sg <= -0.5):
+        return "efeito comum aos contextos (restrição de forma)"
+    if np.nanmax(sg) >= 0.5 and np.nanmin(sg) <= -0.5:
+        return "efeito que muda de sinal com o contexto (hierárquico)"
+    return "efeito que muda de intensidade com o contexto (hierárquico)"
+
+
+def lenses(ds, designs, cfg, oof_ablation: Optional[dict] = None, n_bins: int = 8) -> Dict[str, pd.DataFrame]:
+    """Quatro estruturas (aditiva, por limiares, interativa livre e interativa dirigida) ajustadas ao mesmo
+    conjunto completo e às mesmas dobras kNNDM. Para cada uma: credibilidade (ganho do relevo sobre a base),
+    importância por nível e por variável (permutação sob kNNDM, IC por pixel), curva ALE em cada dobra (forma e
+    estabilidade do sinal) e sinal por contexto. Depois, a concordância entre estruturas por variável."""
+    cols = ds.cols(*SETS[FULL])
+    X, y = ds.df[cols].reset_index(drop=True), ds.y
+    splits = designs.knndm_splits()
+    boot = ClusterBootstrap(ds.unit, cfg.n_boot, cfg.seed)
+    fcols = ds.levels["Formas"]
+    freq = ds.df["forma"].value_counts().to_dict()
+    numeric = [(v, "Local") for v in ds.levels["Local"]] + [(v, "Regional") for v in ds.levels["Regional"]]
+    edges = {v: np.unique(np.nanquantile(X[v].to_numpy(float), np.linspace(0, 1, n_bins + 1))) for v, _ in numeric}
+    numeric = [(v, lv) for v, lv in numeric if len(edges[v]) >= 3]
+    variables = numeric + [("forma", "Formas")]
+    ctx = ds.df["contexto"].to_numpy(object)
+    rng = np.random.default_rng(cfg.seed)
+    cred, levels, matrix, curves = [], [], [], []
+    for S in C.LENSES:
+        print(f"Lentes: {C.MODEL_LABEL[S]}")
+        fits, p0 = _fold_fits(S, cfg, X, y, splits)
+        if oof_ablation and (S, "Base") in oof_ablation:
+            pb = oof_ablation[(S, "Base")]
+        else:
+            pb = oof_predictions(S, cfg, ds.df[ds.cols("Base")].reset_index(drop=True), y, splits)
+        d = delta_oof(y, pb, p0, boot)
+        cred.append({"estrutura": S, "rotulo": C.MODEL_LABEL[S], "suposicao": C.LENS_ASSUMPTION[S],
+                     "R2_base_kNNDM": r2(y, pb), "R2_relevo_kNNDM": r2(y, p0), "dR2_relevo": d[0],
+                     "dR2_inf": d[1], "dR2_sup": d[2], "credivel": bool(d[1] > 0)})
+        for lv in ("Local", "Formas", "Regional"):
+            v, lo, hi = _perm_loss(fits, X, y, p0, ds.levels[lv], cfg.n_perm_repeats, rng, boot)
+            levels.append({"estrutura": S, "nivel": C.LEVEL_LABEL[lv], "perda_R2_kNNDM": v, "inf": lo, "sup": hi})
+        full = make_model(S, cfg).fit(X, y)
+        for v, lv in variables:
+            vc = fcols if v == "forma" else [v]
+            loss, lo, hi = _perm_loss(fits, X, y, p0, vc, cfg.n_perm_repeats, rng, boot)
+            if v == "forma":
+                xs = np.arange(1, 4, dtype=float)
+                fc = np.array([_form_effect(m.predict, X, fcols, freq) for m, _ in fits])
+                ctx_curves = {c: _form_effect(full.predict, X[ctx == c].reset_index(drop=True), fcols, freq)
+                              for c in C.CONTEXT_LABELS if (ctx == c).sum() > 30}
+            else:
+                xs = edges[v]
+                fc = np.array([_ale_batch(m.predict, X, v, xs) for m, _ in fits])
+                ctx_curves = {}
+                for c in C.CONTEXT_LABELS:
+                    sub = X[ctx == c].reset_index(drop=True)
+                    if len(sub) > 30:
+                        e = np.unique(np.nanquantile(sub[v].to_numpy(float), np.linspace(0, 1, n_bins + 1)))
+                        ctx_curves[c] = (e, _ale_batch(full.predict, sub, v, e)) if len(e) >= 3 else None
+            med = np.median(fc, axis=0)
+            rho_med = spearman(xs, med, min_n=3)
+            fold_signs = np.array([_sign(spearman(xs, c, min_n=3)) for c in fc])
+            s_med = _sign(rho_med)
+            estab = float(np.mean(fold_signs == s_med)) if s_med != 0 else float(np.mean(fold_signs == 0))
+            sg_ctx = []
+            for c in C.CONTEXT_LABELS:
+                cc = ctx_curves.get(c)
+                if cc is None:
+                    sg_ctx.append(np.nan)
+                elif v == "forma":
+                    sg_ctx.append(spearman(xs, cc, min_n=3))
+                else:
+                    sg_ctx.append(spearman(cc[0], cc[1], min_n=3))
+            matrix.append({"estrutura": S, "variavel": v, "rotulo": C.LABELS.get(v, v), "nivel": C.LEVEL_LABEL[lv],
+                           "perda_R2_kNNDM": loss, "perda_inf": lo, "perda_sup": hi, "rho_curva": rho_med,
+                           "sinal": s_med, "estabilidade_sinal": estab,
+                           "amplitude_gm2": float(med.max() - med.min()),
+                           **{f"sinal_{c}": sg for c, sg in zip(C.CONTEXT_LABELS, sg_ctx)},
+                           "papel": _papel(lv, lo, sg_ctx)})
+            xvals = X[v].to_numpy(float) if v != "forma" else None
+            for i, xv in enumerate(xs):
+                pct = float(np.nanmean(xvals <= xv) * 100) if xvals is not None else np.nan
+                curves.append({"estrutura": S, "variavel": v, "x": xv, "percentil": pct, "mediana": med[i],
+                               "p10": np.percentile(fc[:, i], 10), "p90": np.percentile(fc[:, i], 90)})
+    matrix = pd.DataFrame(matrix)
+    curves = pd.DataFrame(curves)
+    conc = concordance(matrix, curves, pd.DataFrame(cred))
+    return {"credibilidade": pd.DataFrame(cred), "niveis": pd.DataFrame(levels), "matriz": matrix,
+            "concordancia": conc, "curvas": curves}
+
+
+def concordance(matrix: pd.DataFrame, curves: pd.DataFrame, cred: pd.DataFrame) -> pd.DataFrame:
+    """Por variável: sinal aprendido por cada estrutura, correlação média entre as curvas medianas e a leitura.
+    Só contam como evidência as estruturas em que a variável reduz o erro na transferência (IC da perda > 0)."""
+    sym = {1: "+", -1: "−", 0: "0"}
+    rows = []
+    for v, g in matrix.groupby("variavel", sort=False):
+        g = g.set_index("estrutura").reindex(C.LENSES)
+        informative = g.index[g["perda_inf"] > 0].tolist()
+        cv = curves[curves.variavel == v].pivot(index="x", columns="estrutura", values="mediana")
+        cv = cv[[s for s in C.LENSES if s in cv.columns]]
+        rs = [np.corrcoef(cv[a], cv[b])[0, 1] for i, a in enumerate(cv.columns) for b in cv.columns[i + 1:]
+              if cv[a].std() > 0 and cv[b].std() > 0]
+        sig = g["sinal"].astype(int)
+        nz = sig[sig != 0]
+        if not informative:
+            leitura = "sem sinal na transferência em nenhuma estrutura"
+        elif len(nz) == len(sig) and nz.nunique() == 1:
+            leitura = "relação robusta às estruturas"
+        elif nz.nunique() > 1:
+            leitura = "relação dependente da estrutura (sinais opostos)"
+        else:
+            leitura = "concordância parcial (parte das estruturas sem tendência)"
+        rows.append({"variavel": v, "rotulo": g["rotulo"].dropna().iloc[0], "nivel": g["nivel"].dropna().iloc[0],
+                     **{f"sinal_{s}": sym[int(sig[s])] for s in C.LENSES},
+                     "estruturas_informativas": ", ".join(C.MODEL_LABEL[s] for s in informative) or "nenhuma",
+                     "perda_media_R2": float(g["perda_R2_kNNDM"].mean()),
+                     "r_medio_entre_curvas": float(np.mean(rs)) if rs else np.nan, "leitura": leitura})
+    return pd.DataFrame(rows).sort_values("perda_media_R2", ascending=False)
+
+
+def boosting_interaction(ds, designs, cfg) -> pd.DataFrame:
+    """H1.3 com uma única família de modelo: boosting aditivo, com interação dirigida (relevo local e forma ×
+    contexto regional) e irrestrito, com a mesma configuração. Diferenças pareadas sob kNNDM e aleatória."""
     cols = ds.cols(*SETS[FULL])
     X, y = ds.df[cols], ds.y
-    rng = np.random.default_rng(cfg.seed)
-    fitted = []
-    base = np.full(len(y), np.nan)
-    for tr, te in designs.knndm_splits():
-        m = make_model("RF", cfg).fit(X.iloc[tr], y[tr])
-        base[te] = m.predict(X.iloc[te])
-        fitted.append((m, te))
-    r0 = r2(y, base)
-    full = make_model("RF", cfg).fit(X, y)
-    variables = [(v, "Local") for v in ds.levels["Local"]] + [(v, "Regional") for v in ds.levels["Regional"]] + \
-                [("forma", "Formas")]
+    knn, rnd = designs.knndm_splits(), designs.random_splits
+    boot = ClusterBootstrap(ds.unit, cfg.n_boot, cfg.seed)
+    oof = {m: oof_predictions(m, cfg, X, y, knn) for m in C.GBM_VARIANTS}
+    rep = {m: repeated_predictions(m, cfg, X, y, rnd) for m in C.GBM_VARIANTS}
     rows = []
-    for v, lv in variables:
-        vc = ds.levels["Formas"] if v == "forma" else [v]
-        losses = []
-        for _ in range(cfg.n_perm_repeats):
-            p = np.full(len(y), np.nan)
-            for m, te in fitted:
-                Xp = X.iloc[te].copy()
-                Xp[vc] = Xp[vc].to_numpy()[rng.permutation(len(te))]
-                p[te] = m.predict(Xp)
-            losses.append(r0 - r2(y, p))
-        signs = {}
-        if v == "forma":
-            g = part_eff[(part_eff.modelo == "RF") & (part_eff.nivel == "grupo")]
-            for ctx in C.CONTEXT_LABELS:
-                s = g[g.contexto == ctx].set_index("forma").reindex(C.GROUP_ORDER)["efeito_parcial_gm2"]
-                signs[ctx] = spearman([1, 2, 3], s.to_numpy(), min_n=3) if s.notna().all() else np.nan
-        else:
-            for ctx in C.CONTEXT_LABELS:
-                sub = X[(ds.df["contexto"] == ctx).to_numpy()]
-                a = ale_1d(full.predict, sub.reset_index(drop=True), v) if len(sub) > 30 else None
-                signs[ctx] = spearman(a[0], a[1], min_n=3) if a else np.nan
-        sg = np.array([signs[c] for c in C.CONTEXT_LABELS], float)
-        if np.mean(losses) <= 0:
-            papel = "sem contribuição na transferência"
-        elif lv == "Regional":
-            papel = "descritor do contexto regional"
-        elif np.all(sg >= 0.5) or np.all(sg <= -0.5):
-            papel = "efeito comum aos contextos (restrição de forma)"
-        elif np.nanmax(sg) >= 0.5 and np.nanmin(sg) <= -0.5:
-            papel = "efeito que muda de sinal com o contexto (hierárquico)"
-        else:
-            papel = "efeito que muda de intensidade com o contexto (hierárquico)"
-        rows.append({"variavel": v, "rotulo": C.LABELS.get(v, v), "nivel": C.LEVEL_LABEL[lv],
-                     "perda_R2_kNNDM": np.mean(losses), "perda_min": np.min(losses), "perda_max": np.max(losses),
-                     **{f"sinal_{c}": signs[c] for c in C.CONTEXT_LABELS}, "papel_no_capitulo_3": papel})
-    return pd.DataFrame(rows).sort_values("perda_R2_kNNDM", ascending=False)
+    for m in C.GBM_VARIANTS:
+        a, b = summarize_oof(y, oof[m], boot), summarize_repeated(y, rep[m], rnd)
+        rows.append({"comparacao": C.MODEL_LABEL[m], "tipo": "desempenho", "valor_kNNDM": a["R2"],
+                     "inf_kNNDM": a["R2_inf"], "sup_kNNDM": a["R2_sup"], "valor_aleatoria": b["R2"],
+                     "inf_aleatoria": b["R2_inf"], "sup_aleatoria": b["R2_sup"]})
+        print(f"H1.3 {C.MODEL_LABEL[m]:32s} R² kNNDM {a['R2']:.3f} | aleatória {b['R2']:.3f}")
+    for hi_, lo_, txt in [("GBM_restrito", "GBM_aditivo", "interação dirigida menos aditivo"),
+                          ("GBM_livre", "GBM_restrito", "irrestrito menos interação dirigida"),
+                          ("GBM_livre", "GBM_aditivo", "irrestrito menos aditivo")]:
+        dk = delta_oof(y, oof[lo_], oof[hi_], boot)
+        dr = delta_repeated(y, rep[lo_], rep[hi_], rnd)
+        rows.append({"comparacao": txt, "tipo": "ΔR²", "valor_kNNDM": dk[0], "inf_kNNDM": dk[1], "sup_kNNDM": dk[2],
+                     "valor_aleatoria": dr[0], "inf_aleatoria": dr[1], "sup_aleatoria": dr[2]})
+    return pd.DataFrame(rows)
 
 
 # ----------------------------------------------------------------------------------------------
 # Síntese das hipóteses
 # ----------------------------------------------------------------------------------------------
-def synthesis(delta, did, fo_obs, fo_model, hstat, het) -> pd.DataFrame:
+def synthesis(delta, did, fo_obs, fo_model, hstat, het, gbm=None) -> pd.DataFrame:
     fmt = lambda v, lo, hi: f"{v:+.3f} [{lo:+.3f}; {hi:+.3f}]"
     rows = []
     d = delta.set_index(["modelo", "conjunto", "referencia"])
@@ -411,6 +601,11 @@ def synthesis(delta, did, fo_obs, fo_model, hstat, het) -> pd.DataFrame:
     for _, r in om.iterrows():
         rows.append({"hipotese": "H1.2", "evidencia": f"Ordem das formas nas predições kNNDM, {C.MODEL_LABEL[r.modelo]}",
                      "observado": f"{r.valor:+.3f}", "efeito_presente": bool(r.valor >= 0.1)})
+    if gbm is not None:
+        for _, r in gbm[gbm.tipo == "ΔR²"].iterrows():
+            rows.append({"hipotese": "H1.3", "evidencia": f"Boosting, ΔR² kNNDM, {r.comparacao}",
+                         "observado": fmt(r.valor_kNNDM, r.inf_kNNDM, r.sup_kNNDM),
+                         "efeito_presente": bool(r.inf_kNNDM > 0)})
     for _, r in hstat.iterrows():
         rows.append({"hipotese": "H1.3", "evidencia": f"H² de Friedman, {r.par} (nula aditiva)",
                      "observado": f"{r.H2:.3f} (p95 nula {r.H2_nula_p95:.3f}; p = {r.p_valor:.3f})",

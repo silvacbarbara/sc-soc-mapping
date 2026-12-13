@@ -5,7 +5,10 @@
        dados de treino, controla a suavidade. Não há termos de interação: o efeito de cada covariável é o mesmo em
        toda a paisagem.
   RF   Random Forest: curvas e interações livres.
-  CART árvore única rasa, apenas descritiva (regras do tipo solo e paisagem).
+  CART árvore única rasa: limiares e compartimentos (regras do tipo solo e paisagem).
+  GBM  boosting de gradiente com a mesma configuração em três variantes que diferem só no que pode interagir:
+       aditivo (cada árvore usa uma covariável), restrito (só os pares de config.INTERACTION_PAIRS interagem; as demais
+       covariáveis entram de forma aditiva) e livre (qualquer interação).
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 from sklearn.compose import ColumnTransformer, make_column_selector
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import RidgeCV
 from sklearn.pipeline import Pipeline, make_pipeline
@@ -26,6 +29,42 @@ from . import config as C
 
 BINARY = r"^(forma__|lulc__)"
 NUMERIC = r"^(?!forma__|lulc__)"
+
+
+def interaction_groups(cols: List[str], mode: str):
+    """Restrições de interação do boosting a partir dos nomes das colunas. No modo restrito cada covariável fora dos
+    pares teóricos vira um grupo de uma só variável (efeito aditivo); a forma entra pelas seis indicadoras."""
+    if mode == "aditivo":
+        return "no_interactions"
+    if mode == "livre":
+        return None
+    idx = {c: i for i, c in enumerate(cols)}
+    expand = lambda v: [idx[c] for c in cols if c.startswith("forma__")] if v == "forma" else ([idx[v]] if v in idx else [])
+    groups, covered = [], set()
+    for a, b in C.INTERACTION_PAIRS:
+        g = set(expand(a)) | set(expand(b))
+        if len(g) > 1:
+            groups.append(g)
+            covered |= g
+    return groups + [{i} for i in range(len(cols)) if i not in covered]
+
+
+class GBM:
+    """HistGradientBoostingRegressor com restrições montadas no ajuste, a partir das colunas de X."""
+
+    def __init__(self, mode: str, params: dict, seed: int):
+        self.mode, self.params, self.seed = mode, params, seed
+
+    def fit(self, X, y):
+        cols = list(X.columns)
+        self.model_ = HistGradientBoostingRegressor(interaction_cst=interaction_groups(cols, self.mode),
+                                                    random_state=self.seed, **self.params)
+        self.model_.fit(X.to_numpy(float), y)
+        self.cols_ = cols
+        return self
+
+    def predict(self, X):
+        return self.model_.predict(X[self.cols_].to_numpy(float))
 
 
 def make_model(name: str, cfg, seed: int | None = None):
@@ -46,6 +85,8 @@ def make_model(name: str, cfg, seed: int | None = None):
     if name == "CART":
         return Pipeline([("imp", SimpleImputer(strategy="median")),
                          ("model", DecisionTreeRegressor(random_state=seed, **C.CART_PARAMS))])
+    if name.startswith("GBM_"):
+        return GBM(name.split("_", 1)[1], cfg.gbm_params(), seed)
     raise ValueError(name)
 
 

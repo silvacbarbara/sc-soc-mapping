@@ -128,13 +128,17 @@ fig("fig04_formas_contexto.png")
 md(r"""
 ## 4. H1.3 Interação
 
-Três evidências. (a) Estatística H de Friedman entre a forma (e CTI e declividade) e a escala da rugosidade no RF,
-comparada com uma distribuição nula aditiva, obtida com dados simulados pelo GAM, resíduos permutados e RF
-reajustado. A nula é necessária porque a H tende a ser positiva mesmo sem interação real. (b) Ganho do relevo local e
-das formas além do contexto no RF menos o mesmo ganho no GAM. (c) Resíduo do RF sem formas por forma e contexto.
+Teste principal com uma única família de modelo, para que a comparação não confunda interação com o tipo de
+algoritmo. O boosting de gradiente é ajustado com a mesma configuração em três variantes, que diferem só no que pode
+interagir: aditivo (cada árvore usa uma covariável), com interação dirigida (só forma, CTI e declividade × escala da
+rugosidade; as demais covariáveis entram de forma aditiva) e irrestrito. O número de iterações sai de parada
+antecipada numa validação interna de 15 % do treino de cada dobra. A H1.3 prevê ganho da interação dirigida sobre o
+aditivo sob kNNDM. Evidências complementares: (a) estatística H de Friedman no RF, comparada com uma nula aditiva;
+(b) ganho do relevo no RF menos o ganho no GAM; (c) resíduo do RF sem formas por forma e contexto.
 """)
 code(r"""
 P.h13_interacao(cfg)
+display(tab("t09a_H13_boosting.csv").round(3))
 display(tab("t09_H13_estatistica_H.csv"))
 display(tab("t05_H13_ganho_RF_menos_GAM.csv").round(3))
 display(tab("t11_H13_heterogeneidade.csv"))
@@ -142,18 +146,35 @@ fig("fig05_interacao_contexto.png")
 """)
 
 md(r"""
-## 5. Árvore descritiva e matriz de conhecimento
+## 5. Lentes: o que cada estrutura aprende
 
-A árvore rasa mostra que regras aparecem e com que frequência a mesma variável abre a árvore em reamostragens. A
-matriz de conhecimento resume, para cada variável de relevo, a importância na transferência e o sinal do efeito em
-cada contexto, e sugere o papel na estrutura do Capítulo 3.
+Quatro estruturas, quatro suposições sobre a paisagem: aditivo penalizado (gradiente contínuo e separável), árvore
+única (limiares e compartimentos), Random Forest (interações sem estrutura prévia) e boosting com interação dirigida
+(relevo × contexto regional). Todas usam o conjunto completo e as mesmas dobras kNNDM. Não se trata de escolher a
+melhor, e sim de ver se a relação aprendida entre geomorfometria e COS depende da estrutura.
+
+1. Credibilidade (`t13a`). O ganho do relevo sobre a base em cada estrutura. Uma relação só é interpretada quando a
+   estrutura que a aprendeu prevê melhor fora da área amostrada.
+2. Uso por nível (`t13b`). A perda de R² ao permutar juntas as variáveis de cada nível, o que contorna a divisão do
+   sinal entre variáveis correlacionadas.
+3. Matriz (`t13c`). Para cada estrutura e variável: perda por permutação, sinal da curva ALE, estabilidade do sinal
+   entre dobras, sinal em cada contexto e papel sugerido para o Capítulo 3.
+4. Concordância (`t13d`). Sinal aprendido por cada estrutura, correlação entre as curvas e a leitura: robusta às
+   estruturas, dependente da estrutura, concordância parcial ou sem ganho na transferência.
+5. Árvore (`t12`, `t12b`). Regras da árvore com todos os perfis e com que frequência cada variável abre a árvore em
+   reamostragens por pixel e nas dobras kNNDM, com o limiar da raiz.
 """)
 code(r"""
-P.descricao(cfg)
+P.lentes(cfg)
+display(tab("t13a_lentes_credibilidade.csv").round(3))
+display(tab("t13b_lentes_importancia_niveis.csv").round(3))
+fig("fig08_lentes_niveis.png")
+display(tab("t13d_lentes_concordancia.csv"))
+fig("fig09_lentes_curvas.png")
+display(tab("t13c_lentes_matriz.csv"))
 print((cfg.out / "tabelas" / "t12_arvore_regras.txt").read_text())
 display(tab("t12b_arvore_estabilidade.csv").head(10))
 fig("fig06_arvore_descritiva.png")
-display(tab("t13_matriz_conhecimento.csv"))
 """)
 
 md("## 6. Síntese das hipóteses")

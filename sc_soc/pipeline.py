@@ -3,8 +3,8 @@
     preparar(cfg)        alvo 0 a 30 cm, níveis do relevo, contexto e desenhos de validação
     h11_escala(cfg)      ablação por nível (GAM e RF, kNNDM e aleatória)
     h12_formas(cfg)      ordem das formas por contexto e reprodução pelos modelos
-    h13_interacao(cfg)   estatística H com nula aditiva, diferença RF menos GAM, resíduo por forma e contexto
-    descricao(cfg)       árvore descritiva e matriz de conhecimento
+    h13_interacao(cfg)   boosting aditivo, dirigido e livre; estatística H com nula aditiva; RF menos GAM; resíduos
+    lentes(cfg)          o que cada estrutura aprende (GAM, árvore, RF, boosting dirigido), estabilidade e concordância
     sintese(cfg)         quadro das hipóteses
     mapas(cfg)           estoque predito, área de aplicabilidade e contextos regionais na grade do script 03
 """
@@ -90,28 +90,40 @@ def h12_formas(cfg):
 def h13_interacao(cfg):
     ds, designs = _load(cfg, "dataset.pkl")
     oof = _load(cfg, "oof.pkl")
+    gbm = _save(E.boosting_interaction(ds, designs, cfg).round(4), cfg, "t09a_H13_boosting.csv")
     h = _save(E.interaction_h(ds, cfg).round(4), cfg, "t09_H13_estatistica_H.csv")
     res = _save(E.residual_by_form_context(ds, oof, cfg).round(4), cfg, "t10_H13_residuo_forma_contexto.csv")
     het = _save(E.heterogeneity_of_form_effect(None, ds, oof, cfg).round(4), cfg, "t11_H13_heterogeneidade.csv")
-    F.interaction(h, res, cfg)
-    return h
+    F.interaction(h, res, gbm, cfg)
+    return gbm
 
 
-def descricao(cfg):
+def lentes(cfg):
     ds, designs = _load(cfg, "dataset.pkl")
-    model, text, freq = E.cart_description(ds, cfg)
+    model, text, freq = E.cart_description(ds, cfg, designs)
     (cfg.out / "tabelas" / "t12_arvore_regras.txt").write_text(text)
     _save(freq.round(3), cfg, "t12b_arvore_estabilidade.csv")
     F.cart(model, ds.cols(*E.SETS[E.FULL]), cfg)
-    part = tab(cfg, "t08_H12_efeito_parcial.csv")
-    km = _save(E.knowledge_matrix(ds, designs, cfg, part).round(3), cfg, "t13_matriz_conhecimento.csv")
-    return km
+    oof = _load(cfg, "oof.pkl")
+    L = E.lenses(ds, designs, cfg, oof)
+    _save(L["credibilidade"].round(4), cfg, "t13a_lentes_credibilidade.csv")
+    _save(L["niveis"].round(4), cfg, "t13b_lentes_importancia_niveis.csv")
+    _save(L["matriz"].round(3), cfg, "t13c_lentes_matriz.csv")
+    _save(L["concordancia"].round(3), cfg, "t13d_lentes_concordancia.csv")
+    _save(L["curvas"].round(3), cfg, "t13e_lentes_curvas.csv")
+    F.lens_levels(L["credibilidade"], L["niveis"], cfg)
+    F.lens_curves(L["curvas"], L["concordancia"], cfg)
+    return L["concordancia"]
+
+
+descricao = lentes      # nome antigo
 
 
 def sintese(cfg):
     q = E.synthesis(tab(cfg, "t04_H11_delta_R2.csv"), tab(cfg, "t05_H13_ganho_RF_menos_GAM.csv"),
                     tab(cfg, "t06_H12_ordem_observada.csv"), tab(cfg, "t07_H12_reproducao_modelos.csv"),
-                    tab(cfg, "t09_H13_estatistica_H.csv"), tab(cfg, "t11_H13_heterogeneidade.csv"))
+                    tab(cfg, "t09_H13_estatistica_H.csv"), tab(cfg, "t11_H13_heterogeneidade.csv"),
+                    tab(cfg, "t09a_H13_boosting.csv"))
     _save(q, cfg, "t14_sintese_hipoteses.csv")
     ds, designs = _load(cfg, "dataset.pkl")
     (cfg.out / "registro_execucao.json").write_text(json.dumps({
@@ -119,6 +131,7 @@ def sintese(cfg):
         "regra_alvo": cfg.target_rule, "b_lei_potencia": ds.target_report["b"],
         "tercis_rough_scale": ds.context_breaks, "fonte_tercis": ds.context_source, "kNNDM_q": int(designs.knndm_q),
         "gam": {"nos": C.GAM_KNOTS, "alphas": list(C.GAM_ALPHAS)}, "rf": cfg.rf_params(), "cart": C.CART_PARAMS,
+        "boosting": cfg.gbm_params(), "pares_interacao": C.INTERACTION_PAIRS,
         "n_boot": cfg.n_boot, "particoes_aleatorias": cfg.n_random_reps, "H_pontos": cfg.h_n_points,
         "H_replicas_nulas": cfg.h_n_null, "quick": cfg.quick}, indent=2, ensure_ascii=False, default=str))
     return q
@@ -129,7 +142,7 @@ def tudo(cfg):
     h11_escala(cfg)
     h12_formas(cfg)
     h13_interacao(cfg)
-    descricao(cfg)
+    lentes(cfg)
     return sintese(cfg)
 
 

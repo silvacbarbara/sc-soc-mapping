@@ -10,7 +10,9 @@ from . import config as C
 
 W = 7.2
 GREY = "#6B6B6B"
-MODEL_STYLE = {"GAM": ("#E69F00", "s"), "RF": ("#0072B2", "o")}
+MODEL_STYLE = {"GAM": ("#E69F00", "s"), "RF": ("#0072B2", "o"), "CART": ("#CC79A7", "D"),
+               "GBM_restrito": ("#009E73", "^")}
+LENS_DASH = {"GAM": "-", "CART": (0, (1, 1.2)), "RF": "-", "GBM_restrito": (0, (4, 1.5))}
 DESIGN_FILL = {"kNNDM": True, "aleatoria": False}
 GROUP_COLOR = {"Dispersora": "#D55E00", "Transição": "#999999", "Acumuladora": "#009E73"}
 GROUP_MARK = {"Dispersora": "v", "Transição": "o", "Acumuladora": "^"}
@@ -28,6 +30,11 @@ def save(fig, cfg, stem):
     fig.savefig(cfg.out / "figuras" / f"{stem}.png")
     plt.close(fig)
     print(f"Figura salva: {stem}.png")
+
+
+def titled(ax, s, text, **kw):
+    """Título com a letra do painel na mesma linha, à esquerda (evita sobreposição com rótulos longos)."""
+    ax.set_title(f"$\\bf{{{s}}}$   {text}", loc="left", **kw)
 
 
 def letter(ax, s):
@@ -139,34 +146,53 @@ def forms(meds, part, cfg):
     save(fig, cfg, "fig04_formas_contexto")
 
 
-def interaction(hstat, resid, cfg):
+def interaction(hstat, resid, gbm, cfg):
     # Methods: fig05_interacao_contexto.png
-    # 1. (a) H² de Friedman entre cada variável e a escala da rugosidade no RF (ponto) e intervalo de 95 % da
+    # 1. (a) Boosting de gradiente com a mesma configuração em três variantes: aditivo, com interação dirigida (forma,
+    #    CTI e declividade × escala da rugosidade) e irrestrito. ΔR² pareado; kNNDM com IC 95 % por bootstrap de
+    #    pixels, partições aleatórias com percentis 2,5 e 97,5 entre partições.
+    # 2. (b) H² de Friedman entre cada variável e a escala da rugosidade no RF (ponto) e faixa até o p95 da
     #    distribuição nula aditiva (GAM + resíduos permutados, RF reajustado).
-    # 2. (b) Resíduo relativo médio do RF sem formas, log(1 + obs) − log(1 + pred), por grupo e contexto, IC 95 %.
+    # 3. (c) Resíduo relativo médio do RF sem formas, log(1 + obs) − log(1 + pred), por grupo e contexto, IC 95 %.
     style()
-    fig, axes = plt.subplots(1, 2, figsize=(W, 2.8), gridspec_kw={"width_ratios": [1, 1.4]})
-    yy = np.arange(len(hstat))
-    axes[0].hlines(yy, 0, hstat["H2_nula_p95"], color="#BBBBBB", lw=6, label="nula aditiva, até p95")
-    axes[0].plot(hstat["H2"], yy, "o", color="#0072B2", ms=6, label="observado")
-    axes[0].set_yticks(yy, hstat["par"].str.replace(" × ", "\n× "))
+    from matplotlib.ticker import MaxNLocator
+    fig, axes = plt.subplots(1, 3, figsize=(W, 3.1), gridspec_kw={"width_ratios": [1.15, 0.8, 1.1]})
+    g = gbm[gbm.tipo == "ΔR²"].reset_index(drop=True)
+    yy = np.arange(len(g))
+    for j, (des, fill, lab) in enumerate([("kNNDM", True, "Transferência (kNNDM)"),
+                                          ("aleatoria", False, "Interpolação (aleatória)")]):
+        v = g[f"valor_{des}"]
+        axes[0].errorbar(v, yy + (j - 0.5) * 0.28, xerr=[v - g[f"inf_{des}"], g[f"sup_{des}"] - v], fmt="o",
+                         color="#009E73", mfc="#009E73" if fill else "white", ms=5, capsize=2, lw=1, label=lab)
+    axes[0].axvline(0, color=GREY, lw=0.8)
+    axes[0].set_yticks(yy, [t.replace(" menos ", "\nmenos ").capitalize() for t in g["comparacao"]])
     axes[0].invert_yaxis()
-    axes[0].set(xlabel="H² de Friedman", title="Interação com o contexto regional")
-    axes[0].legend(loc="lower right", fontsize=7)
+    axes[0].set_xlabel("ΔR²")
+    titled(axes[0], "a", "Boosting, muda só a interação")
+    axes[0].legend(loc="upper center", bbox_to_anchor=(0.5, -0.28), fontsize=7)
+    yy = np.arange(len(hstat))
+    axes[1].hlines(yy, 0, hstat["H2_nula_p95"], color="#BBBBBB", lw=6, label="nula aditiva, até p95")
+    axes[1].plot(hstat["H2"], yy, "o", color="#0072B2", ms=6, label="observado (RF)")
+    short = {"forma": "Forma", "cti": "CTI", "slope": "Declividade"}
+    axes[1].set_yticks(yy, [short.get(v, v) for v in hstat["variavel"]])
+    axes[1].invert_yaxis()
+    axes[1].xaxis.set_major_locator(MaxNLocator(3))
+    axes[1].set_xlabel("H² com a escala da rugosidade")
+    titled(axes[1], "b", "Interação no RF")
+    axes[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.28), fontsize=7)
     x = np.arange(len(C.CONTEXT_LABELS))
     for i, grp in enumerate(C.GROUP_ORDER):
         s = resid[resid.forma == grp].set_index("contexto").reindex(C.CONTEXT_LABELS)
-        axes[1].errorbar(x + (i - 1) * 0.15, s["residuo_medio_log"], yerr=[s["residuo_medio_log"] - s["inf"],
+        axes[2].errorbar(x + (i - 1) * 0.15, s["residuo_medio_log"], yerr=[s["residuo_medio_log"] - s["inf"],
                          s["sup"] - s["residuo_medio_log"]], fmt=GROUP_MARK[grp], color=GROUP_COLOR[grp], ms=5,
                          capsize=2, lw=1, label=grp)
-    axes[1].axhline(0, color=GREY, lw=0.8)
-    axes[1].set_xticks(x, ["Fina", "Intermediária", "Ampla"])
-    axes[1].set(xlabel="Escala da rugosidade", ylabel="Resíduo relativo médio\n(> 0, modelo subestima)",
-                title="O que o modelo sem formas deixa por explicar")
-    axes[1].legend(loc="best", fontsize=7)
-    for a, s in zip(axes, "ab"):
-        letter(a, s)
-    fig.tight_layout(w_pad=2.5)
+    axes[2].axhline(0, color=GREY, lw=0.8)
+    axes[2].set_xticks(x, ["Fina", "Interm.", "Ampla"])
+    axes[2].set(xlabel="Escala da rugosidade", ylabel="Resíduo relativo médio\n(> 0, modelo subestima)")
+    titled(axes[2], "c", "Resíduo do RF sem formas")
+    axes[2].legend(loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=3, fontsize=7, handletextpad=0.2,
+                   columnspacing=0.8)
+    fig.tight_layout(w_pad=1.2)
     save(fig, cfg, "fig05_interacao_contexto")
 
 
@@ -235,3 +261,87 @@ def maps(out, resumo, ds, cfg):
         letter(ax, s)
     fig.tight_layout(w_pad=1.0)
     save(fig, cfg, "fig07_mapas")
+
+
+def lens_levels(cred, levels, cfg):
+    # Methods: fig08_lentes_niveis.png
+    # 1. Quatro estruturas ajustadas ao conjunto completo (base e três níveis de relevo) nas mesmas dobras kNNDM.
+    # 2. (a) Ganho do relevo sobre a base em cada estrutura, ΔR² pareado com IC 95 % por bootstrap de pixels.
+    # 3. (b) Perda de R² sob kNNDM ao permutar juntas as variáveis de cada nível dentro da dobra de teste
+    #    (repetições de permutação; IC 95 % por bootstrap de pixels).
+    style()
+    fig, axes = plt.subplots(1, 2, figsize=(W, 2.6), gridspec_kw={"width_ratios": [1, 1.3]})
+    S = [s for s in C.LENSES if s in set(cred.estrutura)]
+    c = cred.set_index("estrutura").reindex(S)
+    yy = np.arange(len(S))
+    for i, s in enumerate(S):
+        col, mk = MODEL_STYLE[s]
+        r = c.loc[s]
+        axes[0].errorbar(r.dR2_relevo, i, xerr=[[r.dR2_relevo - r.dR2_inf], [r.dR2_sup - r.dR2_relevo]], fmt=mk,
+                         color=col, ms=5, capsize=2, lw=1)
+    axes[0].axvline(0, color=GREY, lw=0.8)
+    axes[0].set_yticks(yy, [C.MODEL_LABEL[s].replace(" com ", "\ncom ") for s in S])
+    axes[0].invert_yaxis()
+    axes[0].set(xlabel="ΔR² kNNDM, relevo sobre a base", title="Ganho do relevo sobre a base")
+    lv = [C.LEVEL_LABEL[k] for k in ("Regional", "Local", "Formas")]
+    for j, s in enumerate(S):
+        col, mk = MODEL_STYLE[s]
+        d = levels[levels.estrutura == s].set_index("nivel").reindex(lv)
+        y2 = np.arange(len(lv)) + (j - (len(S) - 1) / 2) * 0.17
+        axes[1].errorbar(d["perda_R2_kNNDM"], y2, xerr=[d["perda_R2_kNNDM"] - d["inf"], d["sup"] - d["perda_R2_kNNDM"]],
+                         fmt=mk, color=col, ms=4, capsize=1.5, lw=1, label=C.MODEL_LABEL[s])
+    axes[1].axvline(0, color=GREY, lw=0.8)
+    axes[1].set_yticks(range(len(lv)), lv)
+    axes[1].invert_yaxis()
+    axes[1].set(xlabel="Perda de R² kNNDM ao permutar o nível", title="Perda ao permutar cada nível")
+    h, l = axes[1].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", ncol=4, bbox_to_anchor=(0.5, -0.04), fontsize=7)
+    for a, s in zip(axes, "ab"):
+        letter(a, s)
+    fig.tight_layout(rect=[0, 0.07, 1, 1], w_pad=2.5)
+    save(fig, cfg, "fig08_lentes_niveis")
+
+
+def lens_curves(curves, conc, cfg, n_vars=6):
+    # Methods: fig09_lentes_curvas.png
+    # 1. Mesmas quatro estruturas e dobras kNNDM da fig08; variáveis ordenadas pela perda média de R² entre estruturas.
+    # 2. Variáveis contínuas: ALE de primeira ordem com limites fixos nos octis da variável, centrado na média dos
+    #    perfis, calculado com o modelo de cada dobra; linha = mediana das dobras, faixa = percentis 10 e 90;
+    #    eixo x em percentis da variável.
+    # 3. Forma de relevo: efeito parcial de cada grupo funcional (média das classes ponderada pela frequência),
+    #    centrado, também por dobra.
+    style()
+    short = {"relação robusta às estruturas": "robusta às estruturas",
+             "relação dependente da estrutura (sinais opostos)": "depende da estrutura",
+             "concordância parcial (parte das estruturas sem tendência)": "concordância parcial",
+             "sem sinal na transferência em nenhuma estrutura": "sem ganho na transferência"}
+    top = conc["variavel"].tolist()[:n_vars]
+    ncol = 3
+    nrow = int(np.ceil(len(top) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(W, 2.3 * nrow + 0.4))
+    axes = np.atleast_1d(axes).ravel()
+    S = [s for s in C.LENSES if s in set(curves.estrutura)]
+    for ax, v, lt in zip(axes, top, "abcdef"):
+        for s in S:
+            col, mk = MODEL_STYLE[s]
+            d = curves[(curves.estrutura == s) & (curves.variavel == v)].sort_values("x")
+            xx = d["x"] if v == "forma" else d["percentil"]
+            ax.fill_between(xx, d["p10"], d["p90"], color=col, alpha=0.12, lw=0)
+            ax.plot(xx, d["mediana"], color=col, ls=LENS_DASH[s], lw=1.4, marker=mk, ms=3, label=C.MODEL_LABEL[s])
+        ax.axhline(0, color=GREY, lw=0.6)
+        leit = short.get(conc.set_index("variavel").loc[v, "leitura"], "")
+        titled(ax, lt, C.LABELS.get(v, v), fontsize=8)
+        ax.text(0.02, 0.97, leit, transform=ax.transAxes, fontsize=7, color=GREY, va="top")
+        if v == "forma":
+            ax.set_xticks([1, 2, 3], ["Dispersora", "Transição", "Acumuladora"])
+        else:
+            ax.set_xticks([0, 50, 100])
+            ax.set_xlabel("Percentil", fontsize=7)
+    for ax in axes[len(top):]:
+        ax.axis("off")
+    for ax in axes[::ncol]:
+        ax.set_ylabel("Efeito (g m⁻²)")
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", ncol=4, bbox_to_anchor=(0.5, -0.01), fontsize=7)
+    fig.tight_layout(rect=[0, 0.05, 1, 1], h_pad=1.2, w_pad=1.5)
+    save(fig, cfg, "fig09_lentes_curvas")
