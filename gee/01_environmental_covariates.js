@@ -11,7 +11,7 @@
  *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
  *   Exportação a 90 m (EPSG:31982, SIRGAS 2000 / UTM 22S). Recorte: retângulo envolvente do estado.
  *
- *   V025 (dez/2026), em relação à V024/V025:
+ *   V025 (dez/2026), em relação à V024:
  *     1. Formas de relevo (lf_comp) sem pixels vazios. O asset SC_LandForms não tem classe em terreno plano,
  *        onde as curvaturas são nulas ou indefinidas (planícies costeiras). Regra: pixel sem classe com
  *        declividade < SLOPE_FLAT_PCT recebe Pl (6), critério de relevo plano (0 a 3 %) do Manual de
