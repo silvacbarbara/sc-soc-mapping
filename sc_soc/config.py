@@ -127,6 +127,7 @@ class Config:
     target: str = "estoque"            # g m-2, estoque ACUMULADO de 0 até 'profundidade'
     depth: str = "profundidade"        # profundidade inferior (cm) do estoque acumulado
     year: str = "ano"
+    sample: str = "dataset_id"         # unidade da amostra: o PERFIL (perfis distintos podem ter a mesma coordenada)
     loc: str = "coord_key"
     pixel: str = "pixel_key"
     dataset: str = "dataset_id"
@@ -135,11 +136,13 @@ class Config:
     landform: str = "lf_comp"
     ubr: str = "ubr_cod"
 
-    # Alvo 0–30 cm. "observado": só registros de 30 cm. "harmonizado": observados + extrapolação por lei de
-    # potência S30 = Sd (30/d)^b para locais sem 30 cm e d >= min_depth_harmonize (ver alvo.py).
+    # Alvo 0–30 cm. "harmonizado": observados + extrapolação por lei de potência S30 = Sd (30/d)^b para perfis
+    # sem 30 cm (ver alvo.py); nenhum perfil é excluído, cada extrapolado leva o erro esperado da sua classe de
+    # profundidade. "observado": só perfis com 30 cm (análise de sensibilidade, não a principal).
+    # min_depth_harmonize > 0 exclui perfis mais rasos que esse valor (sensibilidade).
     target_rule: str = "harmonizado"
     target_depth: float = 30.0
-    min_depth_harmonize: float = 15.0
+    min_depth_harmonize: float = 0.0
 
     # Precisão das coordenadas originais (casas decimais). <= coarse_decimals: posição incerta em ~1 km ou mais.
     coarse_decimals: int = 2

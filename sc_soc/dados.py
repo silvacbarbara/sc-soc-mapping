@@ -13,7 +13,7 @@ from .alvo import build_target
 
 @dataclass
 class Dataset:
-    df: pd.DataFrame          # uma linha por local-ano (amostra), com alvo, contextos e covariáveis
+    df: pd.DataFrame          # uma linha por perfil (amostra), com alvo, contextos e covariáveis
     features: List[str]       # covariáveis preditoras (já com as indicadoras de uso da terra)
     groups: Dict[str, List[str]]
     xy: np.ndarray            # coordenadas métricas (m)
@@ -77,15 +77,15 @@ def load_raw(cfg) -> pd.DataFrame:
 def prepare(cfg, raw: pd.DataFrame | None = None) -> Dataset:
     raw = load_raw(cfg) if raw is None else raw
     lon, lat = _pick(raw.columns, cfg.lon_candidates), _pick(raw.columns, cfg.lat_candidates)
-    k = [cfg.loc, cfg.year]
+    k = [cfg.sample]
 
     tgt, rep = build_target(raw, cfg)
 
-    # Covariáveis e metadados por local-ano. As covariáveis estáticas e dinâmicas (ano de coleta) são as mesmas
-    # em todas as profundidades do local-ano; a média só desfaz duplicatas.
-    num_cols = [c for c in raw.select_dtypes("number").columns if c not in (cfg.target, cfg.depth, cfg.year)]
+    # Covariáveis e metadados por perfil. As covariáveis (estáticas e do ano de coleta) são as mesmas em todas as
+    # profundidades do perfil; a média só reúne as linhas de profundidade.
+    num_cols = [c for c in raw.select_dtypes("number").columns if c not in (cfg.target, cfg.depth)]
     agg = {c: "mean" for c in num_cols}
-    for c in (cfg.pixel, cfg.dataset):
+    for c in (cfg.pixel, cfg.loc):
         agg[c] = "first"
     agg[cfg.landform] = "first"
     agg[cfg.ubr] = "first"
@@ -93,7 +93,7 @@ def prepare(cfg, raw: pd.DataFrame | None = None) -> Dataset:
     cov = raw.groupby(k, as_index=False).agg(agg)
     df = tgt.merge(cov, on=k, how="left")
     df["y"] = df["estoque_030"].astype(float)
-    df["fonte_dados"] = df[cfg.dataset].astype(str).str.split("-").str[0]
+    df["fonte_dados"] = df[cfg.sample].astype(str).str.split("-").str[0]
 
     # Precisão das coordenadas originais (casas decimais da menos precisa entre lon e lat).
     df["coord_decimais"] = [min(_decimals(a), _decimals(b)) for a, b in zip(df[lon], df[lat])]
@@ -136,8 +136,26 @@ def prepare(cfg, raw: pd.DataFrame | None = None) -> Dataset:
 def qc_tables(ds: Dataset, cfg) -> Dict[str, pd.DataFrame]:
     df = ds.df
     t = {}
+    # Variância do estoque entre perfis do mesmo pixel de 90 m: nenhuma covariável de 90 m a explica. Por fonte de
+    # dados, porque é dominada por levantamentos densos (ex.: ctb0052, perfis a ~50 m), e com a distância entre perfis.
+    d = df.assign(_u=ds.unit)
+    d = d[d.groupby("_u")["y"].transform("size") > 1]
+    vt = df["y"].var(ddof=1)
+    rows = []
+    for fonte, g in [("todas", d)] + list(d.groupby("fonte_dados")):
+        gg = g.groupby("_u")
+        g = g[gg["y"].transform("size") > 1]
+        if g.empty:
+            continue
+        gg = g.groupby("_u")
+        w = (g["y"] - gg["y"].transform("mean")).pow(2).sum()
+        dof = (gg.size() - 1).sum()
+        dist = gg.apply(lambda x: np.hypot(np.ptp(x["x_m"]), np.ptp(x["y_m"])), include_groups=False).median()
+        rows.append({"fonte": fonte, "pixels": gg.ngroups, "perfis": len(g), "dist_mediana_entre_perfis_m": dist,
+                     "fracao_var_dentro_pixel": (w / dof) / vt})
+    t["qc_variancia_no_pixel"] = pd.DataFrame(rows)
     t["qc_resumo"] = pd.DataFrame([{
-        "amostras_local_ano": len(df), "locais": df[cfg.loc].nunique(), "pixels_90m": len(ds.unit_xy),
+        "perfis": len(df), "coordenadas_distintas": df[cfg.loc].nunique(), "pixels_90m": len(ds.unit_xy),
         "observados_30cm": int((df["fonte_alvo"] == "observado").sum()),
         "harmonizados": int((df["fonte_alvo"] == "harmonizado").sum()),
         "coord_grossa": int(df["precisao_coord"].str.startswith("grossa").sum()),

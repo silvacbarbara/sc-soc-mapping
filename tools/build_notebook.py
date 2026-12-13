@@ -104,12 +104,18 @@ display(tab("qc_resumo.csv").T)
 display(tab("t01a_harmonizacao_validacao.csv").round(3).T)
 display(tab("t01b_harmonizacao_erro_por_profundidade.csv").round(1))
 display(tab("qc_precisao_por_fonte.csv"))
+display(tab("qc_variancia_no_pixel.csv").round(2))   # variância entre perfis do mesmo pixel / variância total
 fig("fig01_harmonizacao_alvo.png")
 display(tab("t02_distancias_validacao.csv"))
 fig("fig02_distancias_validacao.png")
 """)
 
 md(r"""
+**Perfis no mesmo pixel.** Nenhum perfil é eliminado por dividir pixel com outro: cada perfil é uma amostra. O pixel
+de 90 m só define as dobras (perfis do mesmo pixel nunca ficam um no treino e outro no teste) e o bootstrap.
+`qc_variancia_no_pixel` mede a variância do estoque entre perfis do mesmo pixel em relação à variância total: essa
+parte nenhuma covariável de 90 m explica, e ela é um limite para o R².
+
 **Precisão das coordenadas.** `precisao_coord` vem do número de casas decimais da coordenada original (a menos
 precisa entre longitude e latitude). Coordenadas com até 2 casas (0,01° ≈ 1,1 km) não resolvem atributos calculados
 em janelas de ~270 m. A reexportação com 5 casas não muda isso: o valor continua sendo o da fonte (ex.: `-51.50000`).

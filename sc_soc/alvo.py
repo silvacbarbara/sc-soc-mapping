@@ -6,12 +6,15 @@ espessuras diferentes e subestima o estoque 0–30 cm.
 
 Regra adotada
 -------------
-1. Repetições do mesmo local, ano e profundidade: média.
-2. Local-ano com registro de 30 cm: usa o valor observado (fonte_alvo = "observado").
-3. Local-ano sem 30 cm e com profundidade máxima d >= min_depth_harmonize: extrapola pela lei de potência do estoque
-   acumulado, S(d) = a d^b, ou seja, S30 = Sd (30 / d)^b (fonte_alvo = "harmonizado"). O expoente b é a mediana
-   de b_i = ln(S30_i / Sd_i) / ln(30 / d_i) nos perfis que têm d e 30 cm.
-4. Local-ano com d < min_depth_harmonize: descartado (extrapolação longa demais).
+A unidade é o PERFIL (dataset_id), não a coordenada: perfis distintos com a mesma coordenada (comum quando a
+coordenada da fonte foi arredondada) continuam sendo amostras distintas.
+
+1. Repetições do mesmo perfil e profundidade: média.
+2. Perfil com registro de 30 cm: usa o valor observado (fonte_alvo = "observado").
+3. Perfil sem 30 cm: extrapola pela lei de potência do estoque acumulado, S(d) = a d^b, ou seja,
+   S30 = Sd (30 / d)^b (fonte_alvo = "harmonizado"). O expoente b é a mediana de b_i = ln(S30_i / Sd_i) / ln(30 / d_i)
+   nos perfis que têm d e 30 cm. Nenhum perfil é excluído por padrão; com min_depth_harmonize > 0, perfis mais rasos
+   saem (só para a análise de sensibilidade).
 
 A regra é validada por validação cruzada agrupada por perfil nos perfis que têm os dois valores: prevê-se o S30
 a partir do Sd e compara-se com o S30 medido. O erro relativo por classe de profundidade de origem fica
@@ -29,23 +32,22 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupKFold
 
-DEPTH_BINS = [0, 17, 19, 21, 26, 29.9]
-DEPTH_BIN_LABELS = ["15–17 cm", "18–19 cm", "20–21 cm", "22–26 cm", "27–29 cm"]
+DEPTH_BINS = [0, 14.9, 17, 19, 21, 26, 29.9]
+DEPTH_BIN_LABELS = ["< 15 cm", "15–17 cm", "18–19 cm", "20–21 cm", "22–26 cm", "27–29 cm"]
 
 
 def _layer_means(raw: pd.DataFrame, cfg) -> pd.DataFrame:
-    k = [cfg.loc, cfg.year, cfg.depth]
-    return raw.groupby(k, as_index=False)[cfg.target].mean()
+    return raw.groupby([cfg.sample, cfg.depth], as_index=False)[cfg.target].mean()
 
 
 def _pairs(r: pd.DataFrame, cfg) -> pd.DataFrame:
-    k = [cfg.loc, cfg.year]
+    k = [cfg.sample]
     s30 = r[r[cfg.depth] == cfg.target_depth][k + [cfg.target]].rename(columns={cfg.target: "S30"})
-    p = r[(r[cfg.depth] < cfg.target_depth) & (r[cfg.depth] >= cfg.min_depth_harmonize)].merge(s30, on=k)
+    p = r[r[cfg.depth] < cfg.target_depth].merge(s30, on=k)
     p = p[(p[cfg.target] > 0) & (p["S30"] > 0)].copy()
     p["razao"] = p["S30"] / p[cfg.target]
     p["b"] = np.log(p["razao"]) / np.log(cfg.target_depth / p[cfg.depth])
-    p["perfil"] = p[cfg.loc].astype(str) + "_" + p[cfg.year].astype(str)
+    p["perfil"] = p[cfg.sample].astype(str)
     return p.reset_index(drop=True)
 
 
@@ -73,15 +75,15 @@ def validate_power_law(pairs: pd.DataFrame, cfg) -> Tuple[pd.DataFrame, pd.DataF
 
 
 def build_target(raw: pd.DataFrame, cfg) -> Tuple[pd.DataFrame, dict]:
-    """Retorna uma linha por local-ano com o estoque 0–30 cm e o relatório da harmonização."""
+    """Retorna uma linha por perfil com o estoque 0–30 cm e o relatório da harmonização."""
     raw = raw[raw[cfg.target] > 0]
     r = _layer_means(raw, cfg)
-    k = [cfg.loc, cfg.year]
+    k = [cfg.sample]
     pairs = _pairs(r, cfg)
     summary, by_depth, _ = validate_power_law(pairs, cfg)
     b = float(pairs["b"].median())
 
-    last = r.sort_values(cfg.depth).groupby(k, as_index=False).last()      # profundidade máxima de cada local-ano
+    last = r.sort_values(cfg.depth).groupby(k, as_index=False).last()      # profundidade máxima de cada perfil
     last = last.rename(columns={cfg.depth: "prof_origem", cfg.target: "estoque_origem"})
     obs = last["prof_origem"] == cfg.target_depth
     harm = (~obs) & (last["prof_origem"] >= cfg.min_depth_harmonize)
@@ -97,9 +99,9 @@ def build_target(raw: pd.DataFrame, cfg) -> Tuple[pd.DataFrame, dict]:
     out = last[last["fonte_alvo"].isin(keep)].reset_index(drop=True)
     report = {
         "b": b, "validacao": summary, "validacao_por_profundidade": by_depth,
-        "contagem": last["fonte_alvo"].value_counts().rename_axis("fonte_alvo").reset_index(name="locais_ano"),
+        "contagem": last["fonte_alvo"].value_counts().rename_axis("fonte_alvo").reset_index(name="perfis"),
         "profundidade_origem_harmonizados": last.loc[harm, "prof_origem"].value_counts().sort_index()
-        .rename_axis("prof_origem_cm").reset_index(name="locais_ano"),
+        .rename_axis("prof_origem_cm").reset_index(name="perfis"),
         "pares": pairs,
     }
     return out, report
