@@ -11,7 +11,7 @@
  *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
  *   Exportação a 90 m (EPSG:31982, SIRGAS 2000 / UTM 22S). Recorte: retângulo envolvente do estado.
  *
- *   V026 (dez/2026), em relação à V024/V025:
+ *   V025 (dez/2026), em relação à V024/V025:
  *     1. Formas de relevo (lf_comp) sem pixels vazios. O asset SC_LandForms não tem classe em terreno plano,
  *        onde as curvaturas são nulas ou indefinidas (planícies costeiras). Regra: pixel sem classe com
  *        declividade < SLOPE_FLAT_PCT recebe Pl (6), critério de relevo plano (0 a 3 %) do Manual de
@@ -20,7 +20,7 @@
  *        plano (divisão por zero), que o CSV exporta como texto (" -Infinity"). Curvaturas não finitas
  *        recebem 0 (superfície plana); nas demais bandas, valores não finitos viram ausentes (máscara).
  *     3. A coleção dinâmica (vegetação e LULC por ano) não mudou: os scripts 02 e 03 continuam lendo
- *        dinamico_v024. Só o mosaico estático é reexportado (container_v026).
+ *        dinamico_v024. Só o mosaico estático é reexportado (container_v025).
  *
  *   Na Etapa 1 da tese o relevo entra em três níveis: atributos locais (Geomorpho90m, 3 x 3), formas de relevo
  *   (lf_comp, 15 x 15) e contexto regional (elevation, dev_magnitude, dev_scale, rough_magnitude, rough_scale).
@@ -31,12 +31,12 @@
  *   único pixel de 30 m. Camadas de 90 m ou mais grossas são exportadas como estão.
  *
  *   SAÍDAS
- *     predictions/container_v026 .................. covariáveis estáticas (uma imagem)
+ *     predictions/container_v025 .................. covariáveis estáticas (uma imagem)
  *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação e LULC por ano de coleta (inalterada)
  *   Treinamento (script 02): estático + imagem do ano de coleta de cada amostra.
  *   Mapa: estático + imagem de MAP_YEAR.
  *
- * @version V026
+ * @version V025
  *
  * BANDAS, GRUPO E JUSTIFICATIVA (usar no notebook B)
  *   Solo (s) ........... bdod, cec, cfvo, phh2o, clay_fraction, sand_fraction, silt_fraction,
@@ -68,7 +68,7 @@
 // 01. CONFIGURAÇÃO
 // ============================================================================
 
-var version = '026';
+var version = '025';
 
 // Anos de coleta das amostras (histograma do asset c04_2026_11_29_soildata_soc_modeling em SC).
 // O bloco 01b confere se todos os anos do asset estão nesta lista.
@@ -76,7 +76,7 @@ var SAMPLE_YEARS = [1985, 1986, 1987, 1988, 1995, 1997, 1999, 2004, 2005, 2006, 
 var WINDOW = 1;               // composição Landsat em ano ± WINDOW
 var MAP_YEAR = 2016;          // ano da cobertura vegetal usado no mapa final (declarar no texto)
 var EXPORT_STATIC = true;     // mosaico estático (uma tarefa)
-var EXPORT_DYNAMIC = false;    // V026: a coleção dinâmica não mudou; os scripts 02 e 03 leem dinamico_v024
+var EXPORT_DYNAMIC = false;    // V025: a coleção dinâmica não mudou; os scripts 02 e 03 leem dinamico_v024
 var MINERAL_START = 2013;     // índices minerais: Landsat 8/9 (estáticos)
 var MINERAL_END = 2024;
 
@@ -368,7 +368,7 @@ var ogcs = ee.Image.cat([0, 30, 60, 90, 120, 150].map(function (a) {
 // 09. CONTEXTO (não preditoras): FORMAS DE TERRENO E UBR
 // ============================================================================
 
-// Formas de relevo sem pixels vazios (V026):
+// Formas de relevo sem pixels vazios (V025):
 //   1) pixel sem classe e declividade < SLOPE_FLAT_PCT -> Pl (6), relevo plano;
 //   2) pixel ainda sem classe -> moda da vizinhança 3 x 3 (classes válidas vizinhas);
 //   3) restrito à área com MDE (o mar continua sem dado).

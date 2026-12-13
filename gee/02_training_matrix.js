@@ -22,19 +22,19 @@
  *   pixel_key como grupo na validação cruzada (GroupKFold), para que registros do mesmo
  *   local ou pixel não fiquem em treino e teste ao mesmo tempo.
  *
- * @version V026
+ * @version V025
  */
 
 // ============================================================================
 // 01. CONFIGURAÇÃO
 // ============================================================================
 
-var version = '026';               // container_v026: formas sem vazios e sem ±Infinity
+var version = '025';               // container_v025: formas sem vazios e sem ±Infinity
 print('Versão em processamento', version);
 
 var predPath = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/predictions/';
 var STATIC_ASSET = predPath + 'container_v' + version;
-var DYNAMIC_ASSET = predPath + 'dinamico_v024';        // ImageCollection veg_<ano>; não mudou na V026
+var DYNAMIC_ASSET = predPath + 'dinamico_v024';        // ImageCollection veg_<ano>; não mudou na V025
 var dirout = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/trainings/';
 
 // Mesmo asset e mesmos campos do script 00.
