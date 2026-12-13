@@ -20,21 +20,21 @@
  *   e a exportação é dividida em N_PARTS faixas de latitude, uma tarefa por faixa.
  *   O notebook lê e junta todos os arquivos grade_predicao_v024_parte*.csv.
  *
- * @version V024
+ * @version V026
  */
 
 // ============================================================================
 // 01. CONFIGURAÇÃO
 // ============================================================================
 
-var version = '024';
+var version = '026';               // container_v026: formas sem vazios e sem ±Infinity
 var MAP_YEAR = 2016;          // mesmo ano do mapa no script 01
 var GRID_SPACING = 1000;      // m
 var N_PARTS = 4;              // faixas de latitude (tarefas). Aumente se ainda faltar memória.
 
 var predPath = 'projects/ee-babecsilva/assets/UNB-DOUTORADO/predictions/';
 var STATIC_ASSET = predPath + 'container_v' + version;
-var DYNAMIC_ASSET = predPath + 'dinamico_v' + version;
+var DYNAMIC_ASSET = predPath + 'dinamico_v024';        // coleção dinâmica não mudou na V026
 var EXPORT_CRS = 'EPSG:31982';
 
 var state = ee.FeatureCollection('projects/ee-babecsilva/assets/UNB-DOUTORADO/base/IBGE-2024-santa-catarina');

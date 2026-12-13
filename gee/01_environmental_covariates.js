@@ -10,18 +10,33 @@
  *   Covariáveis ambientais contínuas para a predição do estoque de COS (0–30 cm) em Santa Catarina,
  *   organizadas segundo o modelo SCORPAN e, no relevo, segundo a escala (local, vertente, regional).
  *   Exportação a 90 m (EPSG:31982, SIRGAS 2000 / UTM 22S). Recorte: retângulo envolvente do estado.
+ *
+ *   V026 (dez/2026), em relação à V024/V025:
+ *     1. Formas de relevo (lf_comp) sem pixels vazios. O asset SC_LandForms não tem classe em terreno plano,
+ *        onde as curvaturas são nulas ou indefinidas (planícies costeiras). Regra: pixel sem classe com
+ *        declividade < SLOPE_FLAT_PCT recebe Pl (6), critério de relevo plano (0 a 3 %) do Manual de
+ *        Descrição e Coleta de Solo no Campo; os pixels sem classe restantes recebem a moda da vizinhança 3 x 3.
+ *     2. Valores não finitos (±Infinity, NaN). As curvaturas de Brasil_Cur_15x15_SC têm ±Infinity em terreno
+ *        plano (divisão por zero), que o CSV exporta como texto (" -Infinity"). Curvaturas não finitas
+ *        recebem 0 (superfície plana); nas demais bandas, valores não finitos viram ausentes (máscara).
+ *     3. A coleção dinâmica (vegetação e LULC por ano) não mudou: os scripts 02 e 03 continuam lendo
+ *        dinamico_v024. Só o mosaico estático é reexportado (container_v026).
+ *
+ *   Na Etapa 1 da tese o relevo entra em três níveis: atributos locais (Geomorpho90m, 3 x 3), formas de relevo
+ *   (lf_comp, 15 x 15) e contexto regional (elevation, dev_magnitude, dev_scale, rough_magnitude, rough_scale).
+ *   As demais bandas de relevo continuam exportadas, mas não entram no modelo.
  *   Sem reprojeção explícita. As camadas de 30 m (Landsat, SoilGrids gap-fill, MapBiomas Solo e
  *   LULC) passam antes por uma análise de vizinhança 3 x 3 na resolução nativa (média; moda no
  *   LULC), de modo que o pixel tomado na exportação a 90 m representa ~90 x 90 m, e não um
  *   único pixel de 30 m. Camadas de 90 m ou mais grossas são exportadas como estão.
  *
  *   SAÍDAS
- *     predictions/container_estatico_v024 ......... covariáveis estáticas (uma imagem)
- *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação e LULC por ano de coleta
+ *     predictions/container_v026 .................. covariáveis estáticas (uma imagem)
+ *     predictions/dinamico_v024/veg_<ano> ......... índices de vegetação e LULC por ano de coleta (inalterada)
  *   Treinamento (script 02): estático + imagem do ano de coleta de cada amostra.
  *   Mapa: estático + imagem de MAP_YEAR.
  *
- * @version V024
+ * @version V026
  *
  * BANDAS, GRUPO E JUSTIFICATIVA (usar no notebook B)
  *   Solo (s) ........... bdod, cec, cfvo, phh2o, clay_fraction, sand_fraction, silt_fraction,
@@ -53,7 +68,7 @@
 // 01. CONFIGURAÇÃO
 // ============================================================================
 
-var version = '024';
+var version = '026';
 
 // Anos de coleta das amostras (histograma do asset c04_2026_11_29_soildata_soc_modeling em SC).
 // O bloco 01b confere se todos os anos do asset estão nesta lista.
@@ -61,7 +76,7 @@ var SAMPLE_YEARS = [1985, 1986, 1987, 1988, 1995, 1997, 1999, 2004, 2005, 2006, 
 var WINDOW = 1;               // composição Landsat em ano ± WINDOW
 var MAP_YEAR = 2016;          // ano da cobertura vegetal usado no mapa final (declarar no texto)
 var EXPORT_STATIC = true;     // mosaico estático (uma tarefa)
-var EXPORT_DYNAMIC = true;    // índices de vegetação por ano (uma tarefa por ano)
+var EXPORT_DYNAMIC = false;    // V026: a coleção dinâmica não mudou; os scripts 02 e 03 leem dinamico_v024
 var MINERAL_START = 2013;     // índices minerais: Landsat 8/9 (estáticos)
 var MINERAL_END = 2024;
 
@@ -83,6 +98,9 @@ var CURV_SCALE = 100000;
 
 var TERRAIN_MS_ASSET = basePath + 'terreno_multiescala_v1';
 var LANDFORM_ASSET = basePath + 'SC_LandForms';
+// Relevo plano: declividade de 0 a 3 % (Santos et al., Manual de Descrição e Coleta de Solo no Campo).
+// A declividade abaixo está em %, calculada do MERIT DEM.
+var SLOPE_FLAT_PCT = 3;
 var UBR_ASSET = 'projects/mapbiomas-brazil/assets/ANCILLARY/EMBRAPA/UBR_un-basica-relevo-brasil';
 
 // Grade de saída: 90 m em SIRGAS 2000 / UTM 22S (pixels quadrados em metros, mesma projeção das OGC).
@@ -292,8 +310,16 @@ function geomorpho(name, outputName) {
 var meritHydro = ee.Image('MERIT/Hydro/v1_0_1');
 var terrainMS = ee.Image(TERRAIN_MS_ASSET);
 
+// Declividade em %, do MERIT DEM (mesmo MDE do Geomorpho90m). Usada também na regra do relevo plano.
+var slopePct = ee.Terrain.slope(dem).multiply(Math.PI / 180).tan().multiply(100).rename('slope');
+
+// Valores não finitos: abs(x) < 1e30 é falso para ±Infinity e para NaN.
+function isFinite(image) {
+  return image.abs().lt(1e30);
+}
+
 var reliefLocal = ee.Image.cat([
-  ee.Terrain.slope(dem).multiply(Math.PI / 180).tan().multiply(100).rename('slope'),   // %
+  slopePct,
   geomorpho('aspect-sine', 'aspect_sin'), geomorpho('aspect-cosine', 'aspect_cos'),
   geomorpho('eastness', 'eastness'), geomorpho('northness', 'northness'),
   geomorpho('convergence', 'convergence'), geomorpho('roughness', 'roughness'),
@@ -301,8 +327,12 @@ var reliefLocal = ee.Image.cat([
   geomorpho('pcurv', 'pcurv'), geomorpho('tcurv', 'tcurv')
 ]);
 
+// Curvaturas 15 x 15: ±Infinity em terreno plano (divisão por zero) -> 0, superfície plana.
+var curvRaw = ee.Image(CURV_ASSET).select(CURV_BANDS, CURV_NAMES).multiply(CURV_SCALE);
+var curv = curvRaw.where(isFinite(curvRaw).not(), 0);
+
 var reliefHillslope = ee.Image.cat([
-  ee.Image(CURV_ASSET).select(CURV_BANDS, CURV_NAMES).multiply(CURV_SCALE),
+  curv,
   geomorpho('cti', 'cti'), geomorpho('spi', 'spi'),
   ee.Image(basePath + 'SC_MERIT-MIDSLOPE-POSITION').select('b1').rename('midSlope'),
   ee.Image(basePath + 'SC_MERIT-VALLEY-DEPTH').select('b1').rename('valleydepth'),
@@ -338,10 +368,32 @@ var ogcs = ee.Image.cat([0, 30, 60, 90, 120, 150].map(function (a) {
 // 09. CONTEXTO (não preditoras): FORMAS DE TERRENO E UBR
 // ============================================================================
 
+// Formas de relevo sem pixels vazios (V026):
+//   1) pixel sem classe e declividade < SLOPE_FLAT_PCT -> Pl (6), relevo plano;
+//   2) pixel ainda sem classe -> moda da vizinhança 3 x 3 (classes válidas vizinhas);
+//   3) restrito à área com MDE (o mar continua sem dado).
+var lfRaw = ee.Image(LANDFORM_ASSET).select(0).rename('lf_comp');
+var lfFlat = lfRaw.unmask(ee.Image.constant(6).updateMask(slopePct.lt(SLOPE_FLAT_PCT)).rename('lf_comp'));
+var lfFilled = lfFlat.unmask(lfFlat.focalMode({radius: 1, kernelType: 'square', units: 'pixels'}))
+  .updateMask(dem.mask())
+  .rename('lf_comp');
+
 var context = ee.Image.cat([
-  ee.Image(LANDFORM_ASSET).select(0).rename('lf_comp'),
+  lfFilled,
   ee.Image(UBR_ASSET).select(0).rename('ubr_cod')
 ]);
+
+// Conferência: pixels de terra sem forma antes e depois do preenchimento (grade de 900 m, só para checar).
+var land = dem.mask().clip(polygon);
+function semForma(lf) {
+  return land.and(lf.mask().not()).rename('n').reduceRegion({
+    reducer: ee.Reducer.sum(), geometry: polygon, scale: 900, maxPixels: 1e10, tileScale: 4
+  }).get('n');
+}
+print('Pixels de terra sem forma (900 m): antes', semForma(lfRaw), 'depois', semForma(lfFilled));
+Map.addLayer(lfRaw.mask().not().selfMask().clip(polygon), {palette: ['red']}, 'Sem forma no asset original', false);
+Map.addLayer(lfFilled.clip(polygon), {min: 1, max: 6, palette: ['8c510a', 'd8b365', 'f6e8c3', 'c7eae5', '5ab4ac', '01665e']},
+  'Formas de relevo preenchidas', false);
 
 // ============================================================================
 // 10. EXPORTAÇÃO: MOSAICO ESTÁTICO + COLEÇÃO DINÂMICA (UM ANO POR IMAGEM)
@@ -354,6 +406,8 @@ var dynPath = predPath + 'dinamico_v' + version + '/';
 var staticMosaic = ee.Image.cat([
   soil, climate, minerals, reliefLocal, reliefHillslope, reliefRegional, ogcs, context
 ]).toFloat();
+// Nenhum valor não finito sai na exportação: o que restar vira ausente, banda a banda.
+staticMosaic = staticMosaic.updateMask(isFinite(staticMosaic));
 
 var mapVeg = vegetationYear(MAP_YEAR);
 
@@ -372,7 +426,7 @@ if (EXPORT_STATIC) {
   Export.image.toAsset({
     image: staticMosaic,
     description: 'container_estatico_v' + version,
-    assetId: predPath + 'container_v' + version,
+    assetId: predPath + 'container_v' + version,          // nome lido pelos scripts 02 e 03
     crs: EXPORT_CRS,
     scale: EXPORT_SCALE,
     region: region,
